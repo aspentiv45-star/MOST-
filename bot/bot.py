@@ -66,10 +66,6 @@ ROUTER_CONF = os.environ.get("ROUTER_CONF", f"/etc/amnezia/amneziawg/{ROUTER_IFA
 STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/most/state.json")
 STATE_DB = os.environ.get("STATE_DB", os.path.splitext(STATE_FILE)[0] + ".sqlite3")
 ENDPOINT_HOST = os.environ["ENDPOINT_HOST"]
-GERMANY_HOST = "185.21.8.78"
-GERMANY_IDENTITY = "/etc/most/germany.key"
-GERMANY_HOST_KEYS = "/etc/most/germany.known_hosts"
-GERMANY_SYNC = None
 RELAY_HOST = os.environ.get("RELAY_HOST", "")
 # Порт входа в Москве для «🛡 Обхода белых списков»; пусто — тот же, что у AmneziaWG основного сервера.
 # Новый порт на входе: relay.sh --to IP:50967=8054,8055=8054,50968 (старый оставить для старых файлов).
@@ -746,33 +742,29 @@ def ads_blocked(peer):
             and peer.get("kind") not in ROUTER_KINDS)
 
 
-def client_conf(peer, params, host, port=None, *, germany=False):
+def client_conf(peer, params, host, port=None):
     allowed = (router_allowed_ips(host) if peer.get("kind") in ROUTER_KINDS else
                (FULL_TUNNEL if SMART_FULL else smart_allowed_ips()) if mode_of(peer) == "smart" else
                smart_allowed_ips(game_only=True) if mode_of(peer) == "game" else
                PCGAME_NETS[0] if mode_of(peer) == "pcgame" and PCGAME_NETS[0] else allowed_ips())
     # DNS с блокировкой — на VPN-сервере, запросы к нему должны идти через VPN. В списках сетей
     # («только заблокированное», игровой ПК, раздельный туннель) локальные адреса 10.x вырезаны — добавляем.
-    if germany and mode_of(peer) == "full":
-        allowed = FULL_TUNNEL
-    use_adblock = not germany and ads_blocked(peer)
-    if use_adblock and "0.0.0.0/0" not in allowed:
+    if ads_blocked(peer) and "0.0.0.0/0" not in allowed:
         allowed += f",{ADBLOCK_DNS}/32"
     lines = [
         "[Interface]",
         f"PrivateKey = {peer['priv']}",
         f"Address = {peer['ip']}/32",
-        f"DNS = {ADBLOCK_DNS if use_adblock else CLIENT_DNS}",
+        f"DNS = {ADBLOCK_DNS if ads_blocked(peer) else CLIENT_DNS}",
         "MTU = 1280",
     ]
     if CLIENT_PORT and peer.get("kind") not in ROUTER_KINDS and RELAY_HOST and host == RELAY_HOST:
         lines.append(f"ListenPort = {CLIENT_PORT}")
     lines += [f"{k} = {v}" for k, v in obfs_params(peer, params).items()]
-    public_key = params["PublicKey"] if germany else run(["awg", "pubkey"], params["PrivateKey"] + "\n")
     lines += [
         "",
         "[Peer]",
-        f"PublicKey = {public_key}",
+        f"PublicKey = {run(['awg', 'pubkey'], params['PrivateKey'] + chr(10))}",
         f"Endpoint = {host}:{port or params['ListenPort']}",
         f"AllowedIPs = {allowed}",
         "PersistentKeepalive = 25",
@@ -1147,11 +1139,9 @@ def qr_png(text):
     return png
 
 
-def peer_variants(peer, germany_params=None):
+def peer_variants(peer):
     """Файлы конфига: имя, адрес и порт подключения."""
     # Имя файла становится именем туннеля; на iOS оно не длиннее 15 символов.
-    if germany_params is not None:
-        return [(f"{file_base(peer)[:12]}-de.conf", GERMANY_HOST, germany_params["ListenPort"])]
     if mode_of(peer) in DIRECT_MODES and peer.get("kind") not in ROUTER_KINDS:
         # Игровой режим — напрямую на основной сервер, минуя вход в России.
         return [(f"{file_base(peer)}.conf", ENDPOINT_HOST, SMART_PORT if mode_of(peer) == "smart" else GAME_PORT)]
@@ -1169,130 +1159,13 @@ def peer_pub(peer):
     return next((k for k, p in load_state()["peers"].items() if p.get("priv") == peer.get("priv")), None)
 
 
-def germany_configured():
-    return os.path.isfile(GERMANY_IDENTITY) and os.path.isfile(GERMANY_HOST_KEYS)
-
-
-def local_vpn_traffic():
-    try:
-        values = []
-        for counter in ("rx_bytes", "tx_bytes"):
-            with open(f"/sys/class/net/{IFACE}/statistics/{counter}", encoding="ascii") as source:
-                values.append(int(source.read()))
-        return time.monotonic(), sum(values)
-    except (OSError, ValueError):
-        return None
-
-
-def traffic_rate(previous, current):
-    """Traffic in Mbit/s between two samples from the same server."""
-    if not previous or not current:
-        return None
-    try:
-        elapsed = current[0] - previous[0]
-        transferred = current[1] - previous[1]
-        if 0 < elapsed <= 40 and transferred >= 0:
-            return round(transferred * 8 / elapsed / 1_000_000, 1)
-    except (TypeError, IndexError, KeyError):
-        pass
-    return None
-
-
-def germany_available():
-    return GERMANY_SYNC is not None and time.monotonic() - GERMANY_SYNC[0] < 40
-
-
-def sync_germany(peers):
-    result = subprocess.run(
-        ["ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-         "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
-         "-o", f"UserKnownHostsFile={GERMANY_HOST_KEYS}", "-i", GERMANY_IDENTITY,
-         f"root@{GERMANY_HOST}"],
-        input=json.dumps(peers), text=True, capture_output=True, check=True, timeout=15,
-    )
-    params = json.loads(result.stdout)
-    if not params.get("PublicKey") or not 0 < int(params["ListenPort"]) <= 65535:
-        raise ValueError("Invalid Germany server parameters")
-    return params
-
-
-async def germany_loop():
-    global GERMANY_SYNC
-    previous_nl = previous_de = None
-    while True:
-        try:
-            state = load_state()
-            peers = {pub: p["ip"] for pub, p in state["peers"].items()
-                     if p.get("kind") not in ROUTER_KINDS and peer_active(p)
-                     and not blocked_until(state, p["user"])}
-            params = await asyncio.to_thread(sync_germany, peers)
-            current_nl = await asyncio.to_thread(local_vpn_traffic)
-            current_de = params.get("TrafficSample")
-            rates = traffic_rate(previous_nl, current_nl), traffic_rate(previous_de, current_de)
-            previous_nl, previous_de = current_nl, current_de
-            GERMANY_SYNC = (time.monotonic(), params, peers, rates)
-        except Exception:
-            previous_nl = previous_de = None
-            GERMANY_SYNC = None
-            log.exception("не удалось синхронизировать сервер в Германии")
-        await asyncio.sleep(15)
-
-
-def germany_download_problem(pub, peer):
-    if peer.get("kind") in ROUTER_KINDS:
-        return "Германия доступна для конфигов телефона и компьютера."
-    if not germany_configured():
-        return "Германия ещё не подключена к боту. Обратитесь в поддержку."
-    if not germany_available():
-        return "Нет свежей связи с немецким сервером. Повторите скачивание через минуту."
-    if GERMANY_SYNC[2].get(pub) != peer["ip"]:
-        return "Сервер ещё не подтвердил этот конфиг. Повторите скачивание через минуту."
-    return ""
-
-
-def download_buttons(pub, *, netherlands=False, germany=False):
-    action = "dd" if germany else "dl"
+def download_buttons(pub):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🍏 iPhone / 💻 Windows, Mac", callback_data=f"{action}:ios:{pub}")],
-        [InlineKeyboardButton("🤖 Android", callback_data=f"{action}:and:{pub}")],
-        [InlineKeyboardButton("📦 Все режимы сразу", callback_data=f"{action}:allm:{pub}")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data=f"dl:back:{pub}" if netherlands or germany else f"cfg:{pub}")],
+        [InlineKeyboardButton("🍏 iPhone / 💻 Windows, Mac", callback_data=f"dl:ios:{pub}")],
+        [InlineKeyboardButton("🤖 Android", callback_data=f"dl:and:{pub}")],
+        [InlineKeyboardButton("📦 Все режимы сразу", callback_data=f"dl:allm:{pub}")],
+        [InlineKeyboardButton("⬅️ К конфигу", callback_data=f"cfg:{pub}")],
     ])
-
-
-def country_options(pub, peer):
-    nl_rate, de_rate = GERMANY_SYNC[3] if germany_available() else (None, None)
-    germany_ready = germany_available() and GERMANY_SYNC[2].get(pub) == peer["ip"]
-    rates = (nl_rate, de_rate if germany_ready else None)
-    countries = ("🇳🇱 Нидерланды", "🇩🇪 Германия")
-    lines = []
-    for country, rate in zip(countries, rates):
-        measurement = f"{rate:g} Мбит/с" if rate is not None else "нет замера"
-        lines.append(f"{country} · {measurement}")
-    if not germany_ready:
-        status = "временно недоступна" if germany_configured() else "ещё не подключена"
-        lines[1] = f"🇩🇪 Германия · {status}"
-    if None not in rates and rates[0] != rates[1]:
-        recommended = countries[0] if rates[0] < rates[1] else countries[1]
-        lines.append(f"Рекомендуем: {recommended} — сейчас меньше трафика.")
-    elif None not in rates:
-        lines.append("По текущему замеру нагрузка одинаковая.")
-
-    rows = [
-        [InlineKeyboardButton(countries[0], callback_data=f"dl:nl:{pub}")],
-        [InlineKeyboardButton(countries[1], callback_data=f"dl:de:{pub}")],
-    ]
-    return "\n".join(["Текущий трафик VPN (приём + передача)", *lines]), rows
-
-
-def download_screen(pub, peer, heading=""):
-    heading = heading or f"📥 {title(peer)}"
-    if peer.get("kind") in ROUTER_KINDS:
-        return f"{heading}\n\nНа каком устройстве подключаете?", download_buttons(pub)
-
-    summary, rows = country_options(pub, peer)
-    rows.append([InlineKeyboardButton("⬅️ К конфигу", callback_data=f"cfg:{pub}")])
-    return f"{heading}\n\nОдна подписка · две страны. Выберите страну для подключения.\n\n{summary}", InlineKeyboardMarkup(rows)
 
 
 def back_button(pub):
@@ -1321,17 +1194,16 @@ async def show_download(query, pub, note=""):
     if not peer_active(p):
         await show_card(query, pub, f"{note}\nСрок закончился — продлите, и конфиг заработает с новыми настройками.")
         return
-    text, buttons = download_screen(pub, p, note)
-    await query.edit_message_text(text, reply_markup=buttons)
+    await query.edit_message_text(f"{note}\n\n📥 Скачайте новый файл и замените им старый туннель. "
+                                  "На каком устройстве?", reply_markup=download_buttons(pub))
 
 
-def android_buttons(pub, germany=False):
-    action = "dd" if germany else "dl"
+def android_buttons(pub):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔑 Ключ (рекомендуется)", callback_data=f"{action}:key:{pub}")],
-        [InlineKeyboardButton("📄 Файл", callback_data=f"{action}:file:{pub}"),
-         InlineKeyboardButton("🔳 QR-код", callback_data=f"{action}:qr:{pub}")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data=f"dl:de:{pub}" if germany else f"dl:back:{pub}")],
+        [InlineKeyboardButton("🔑 Ключ (рекомендуется)", callback_data=f"dl:key:{pub}")],
+        [InlineKeyboardButton("📄 Файл", callback_data=f"dl:file:{pub}"),
+         InlineKeyboardButton("🔳 QR-код", callback_data=f"dl:qr:{pub}")],
+        [InlineKeyboardButton("⬅️ Назад", callback_data=f"dl:back:{pub}")],
     ])
 
 
@@ -1341,8 +1213,8 @@ async def send_peer(chat_id, peer):
     if peer.get("kind") in ROUTER_KINDS or not pub:
         await deliver_peer(chat_id, peer, "all")
         return
-    text, buttons = download_screen(pub, peer)
-    await USER_BOT.send_message(chat_id, text, reply_markup=buttons)
+    await USER_BOT.send_message(chat_id, f"📥 {title(peer)}: на каком устройстве подключаете?",
+                                reply_markup=download_buttons(pub))
     await maybe_video(chat_id, peer)
 
 
@@ -1400,13 +1272,12 @@ ALL_MODES = {"smart": "osn", "full": "obhod", "game": "game"}
 ALL_MODES_PC = {"smart": "osn", "full": "obhod", "pcgame": "game"}
 
 
-def all_modes_buttons(pub, germany=False):
-    action = "dd" if germany else "dl"
+def all_modes_buttons(pub):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔑 Ключи (AmneziaVPN)", callback_data=f"{action}:amk:{pub}")],
-        [InlineKeyboardButton("🔳 QR-коды", callback_data=f"{action}:amq:{pub}"),
-         InlineKeyboardButton("📄 Файлы", callback_data=f"{action}:amf:{pub}")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data=f"dl:de:{pub}" if germany else f"dl:back:{pub}")],
+        [InlineKeyboardButton("🔑 Ключи (AmneziaVPN)", callback_data=f"dl:amk:{pub}")],
+        [InlineKeyboardButton("🔳 QR-коды", callback_data=f"dl:amq:{pub}"),
+         InlineKeyboardButton("📄 Файлы", callback_data=f"dl:amf:{pub}")],
+        [InlineKeyboardButton("⬅️ Назад", callback_data=f"dl:back:{pub}")],
     ])
 
 
@@ -1417,37 +1288,30 @@ ALL_MODES_HINT = {
 }
 
 
-async def deliver_all_modes(chat_id, peer, fmt="amf", germany_params=None):
+async def deliver_all_modes(chat_id, peer, fmt="amf"):
     """По конфигу на каждый режим — ключами, QR-кодами или файлами (fmt: amk, amq, amf)."""
-    germany = germany_params is not None
-    params = germany_params if germany else server_params(peer_iface(peer)[1])
+    params = server_params(peer_iface(peer)[1])
     base = file_base(peer)
     ids = []
     for mode, suffix in (ALL_MODES_PC if peer.get("os") == "pc" else ALL_MODES).items():
         mp = dict(peer, mode=mode)
-        _, host, port = peer_variants(mp, germany_params)[0]
-        label = MODES[mode]
-        if germany:
-            if mode == "full":
-                suffix, label = "full", "Весь трафик"
-            suffix = f"de-{suffix}"
-            label = f"🇩🇪 {label}"
+        _, host, port = peer_variants(mp)[0]
         name = f"{base[:14 - len(suffix)]}-{suffix}"  # имя туннеля на iOS — до 15 символов
-        text = client_conf(mp, params, host, port, germany=germany)
+        text = client_conf(mp, params, host, port)
         if fmt == "amk":
             key = vpn_key(mp, params, host, port or params["ListenPort"], text)
             if len(key) < 4000:  # больше не влезает в одно сообщение Telegram
-                msg = await USER_BOT.send_message(chat_id, f"{label}\n<code>{key}</code>", parse_mode="HTML")
+                msg = await USER_BOT.send_message(chat_id, f"{MODES[mode]}\n<code>{key}</code>", parse_mode="HTML")
             else:
                 msg = await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()),
                                                    filename=f"{name}.conf",
-                                                   caption=f"{label}: ключ слишком длинный — вот файл.")
+                                                   caption=f"{MODES[mode]}: ключ слишком длинный — вот файл.")
         elif fmt == "amq":
             png = qr_png(text)
             if png:
-                msg = await USER_BOT.send_photo(chat_id, photo=png, caption=label)
+                msg = await USER_BOT.send_photo(chat_id, photo=png, caption=MODES[mode])
             else:
-                msg = await USER_BOT.send_message(chat_id, f"{label}: слишком длинный для QR-кода — "
+                msg = await USER_BOT.send_message(chat_id, f"{MODES[mode]}: слишком длинный для QR-кода — "
                                                            "возьмите ключ или файл.")
         else:
             msg = await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()),
@@ -1521,17 +1385,15 @@ async def send_guide_video(chat_id, which, auto=False):
     return True
 
 
-async def deliver_peer(chat_id, peer, how, germany_params=None):
+async def deliver_peer(chat_id, peer, how):
     """how: file — файл; qr — QR-код; key — ключ для AmneziaVPN; ios — файл и QR; all — всё (роутеры)."""
     if how in ALL_MODES_HINT and peer.get("kind") not in ROUTER_KINDS:
-        await deliver_all_modes(chat_id, peer, how, germany_params)
+        await deliver_all_modes(chat_id, peer, how)
         return
-    germany = germany_params is not None
-    if not germany:
-        await remember_smart_snapshot(peer)
-    params = germany_params if germany else server_params(peer_iface(peer)[1])
-    for filename, host, port in peer_variants(peer, germany_params):
-        text = client_conf(peer, params, host, port, germany=germany)
+    await remember_smart_snapshot(peer)
+    params = server_params(peer_iface(peer)[1])
+    for filename, host, port in peer_variants(peer):
+        text = client_conf(peer, params, host, port)
         file_msg = None
         if how in ("file", "ios", "all"):
             file_msg = await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()), filename=filename,
@@ -2445,15 +2307,11 @@ async def submit_payment(user, target, data, comment, reply_to, months=1, amount
 
 def config_card(state, pub, p, back=True):
     """Экран одного конфига: что он такое и все действия с ним."""
-    summary = ""
-    if peer_active(p) and p.get("kind") not in ROUTER_KINDS:
-        summary, rows = country_options(pub, p)
-    else:
-        rows = [[InlineKeyboardButton("⬇️ Скачать", callback_data=f"get:{pub}")]]
+    row = [InlineKeyboardButton("⬇️ Скачать", callback_data=f"get:{pub}")]
     if not is_admin(p["user"]):
-        rows.append([InlineKeyboardButton(f"🔄 Продлить — {price_for(state, pub)} ₽", callback_data=f"renew:{pub}")])
-    rows.append([InlineKeyboardButton("🏓 Пинг", callback_data=f"png:{pub}"),
-                 InlineKeyboardButton("✏️ Название", callback_data=f"ren:{pub}")])
+        row.append(InlineKeyboardButton(f"🔄 Продлить — {price_for(state, pub)} ₽", callback_data=f"renew:{pub}"))
+    rows = [row, [InlineKeyboardButton("🏓 Пинг", callback_data=f"png:{pub}"),
+                  InlineKeyboardButton("✏️ Название", callback_data=f"ren:{pub}")]]
     if p.get("kind") not in ROUTER_KINDS and os.environ.get("OP_PROFILES", "0") == "1":
         rows.append([InlineKeyboardButton(f"📶 Оператор: {OPERATORS.get(p.get('op'), 'не выбран')}",
                                           callback_data=f"opc:{pub}")])
@@ -2467,10 +2325,7 @@ def config_card(state, pub, p, back=True):
         rows.append([InlineKeyboardButton("⬅️ Все конфиги", callback_data="cfgl:")])
     icon = "📡" if p.get("kind") in ROUTER_KINDS else "📱"
     device = f"\n{OS_NAMES[p['os']]}" if p.get("os") in OS_NAMES else ""
-    text = f"{icon} {title(p)} — {peer_status(p)}{device}"
-    if summary:
-        text += f"\n\n{summary}"
-    return text, InlineKeyboardMarkup(rows)
+    return f"{icon} {title(p)} — {peer_status(p)}{device}", InlineKeyboardMarkup(rows)
 
 
 def config_list(state, uid):
@@ -2578,8 +2433,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if until and action not in ("close", "kdone"):
         await query.answer(blocked_text(until), show_alert=True)
         return
-    german_file = action == "dd" or (action == "dl" and arg.startswith("defile:"))
-    if not german_file and action not in ("gwj", "gwr", "gws", "ckp", "ckc"):  # там ответ — всплывающим окном
+    if action not in ("gwj", "gwr", "gws", "ckp", "ckc"):  # там ответ — всплывающим окном
         await query.answer()
 
     if action == "close":
@@ -2591,53 +2445,33 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if action in ("dl", "dd"):
         how, _, pub = arg.partition(":")
-        germany = action == "dd" or how in ("de", "defile")
         peer = load_state()["peers"].get(pub)
         if not peer or peer["user"] != str(uid):
-            if german_file:
-                await query.answer("Конфиг не найден.", show_alert=True)
-                return
             await query.edit_message_text("Конфиг не найден.")
             return
         if not peer_active(peer):
-            if german_file:
-                await query.answer("Срок конфига закончился.", show_alert=True)
-                return
             await query.edit_message_text(f"{title(peer)}: срок закончился, сначала продлите его.")
             return
-        germany_params = None
-        if germany:
-            problem = germany_download_problem(pub, peer)
-            if how == "de":
-                text = problem or "На каком устройстве подключаете?"
-                await query.edit_message_text(f"🇩🇪 Германия. {text}", reply_markup=download_buttons(pub, germany=True))
-                return
-            if problem:
-                await query.answer(problem, show_alert=True)
-                return
-            germany_params = GERMANY_SYNC[1]
-            await query.answer()
-            if how == "defile":  # Кнопка из старого сообщения с полным туннелем.
-                how = "file"
-                peer = dict(peer, mode="full")
-        if how == "nl":
-            await query.edit_message_text("🇳🇱 Нидерланды. На каком устройстве подключаете?",
-                                          reply_markup=download_buttons(pub, netherlands=True))
-        elif how == "and":
+        # Сообщения из старого меню стран могут оставаться в чате Telegram.
+        if action == "dd" or how in ("de", "defile"):
+            await query.edit_message_text("Эта локация отключена. Скачать конфиг для Нидерландов:",
+                                          reply_markup=download_buttons(pub))
+            return
+        if how == "and":
             await query.edit_message_text(f"🤖 {title(peer)}: как добавить?\n"
                                           "🔑 Ключ — для AmneziaVPN, проще всего.\n"
                                           "📄 Файл — для AmneziaWG.",
-                                          reply_markup=android_buttons(pub, germany=germany))
+                                          reply_markup=android_buttons(pub))
             await maybe_video(query.message.chat_id, peer, "android")
         elif how == "allm":
             await query.edit_message_text(f"📦 {title(peer)}: все режимы сразу. Как прислать?",
-                                          reply_markup=all_modes_buttons(pub, germany=germany))
-        elif how == "back":
-            text, buttons = download_screen(pub, peer)
-            await query.edit_message_text(text, reply_markup=buttons)
+                                          reply_markup=all_modes_buttons(pub))
+        elif how in ("nl", "back"):
+            await query.edit_message_text(f"📥 {title(peer)}: на каком устройстве подключаете?",
+                                          reply_markup=download_buttons(pub))
         elif how in ("ios", "key", "file", "qr", "amk", "amq", "amf"):
             try:
-                await deliver_peer(query.message.chat_id, peer, how, germany_params)
+                await deliver_peer(query.message.chat_id, peer, how)
             except NetworkError:
                 await query.message.reply_text("Telegram не подтвердил отправку. Если сообщение не пришло, повторите скачивание.")
                 return
@@ -2760,8 +2594,8 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if pub in state["peers"]:
                 state["peers"][pub]["mode"] = mode
                 save_state(state)
-        text, buttons = download_screen(pub, mine[pub], f"✅ {title(mine[pub])}: режим «{MODES[mode]}».")
-        await query.edit_message_text(text, reply_markup=buttons)
+        await query.edit_message_text(f"✅ {title(mine[pub])}: режим «{MODES[mode]}». На каком устройстве подключаете?",
+                                      reply_markup=download_buttons(pub))
         return
 
     if action == "kdone":
@@ -3124,8 +2958,8 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not peer_active(peer):
             await show_card(query, arg, "Срок закончился — сначала продлите.")
             return
-        text, buttons = download_screen(arg, peer)
-        await query.edit_message_text(text, reply_markup=buttons)
+        await query.edit_message_text(f"📥 {title(peer)}: на каком устройстве подключаете?",
+                                      reply_markup=download_buttons(arg))
         await maybe_video(query.message.chat_id, peer)
     elif action == "del":
         await query.edit_message_text(
@@ -6300,8 +6134,6 @@ async def amain():
                  asyncio.create_task(tunnel_loop()), asyncio.create_task(giveaway_loop()),
                  asyncio.create_task(waiting_loop()), asyncio.create_task(backup_loop()),
                  asyncio.create_task(ckassa_loop())]
-        if germany_configured():
-            tasks.append(asyncio.create_task(germany_loop()))
 
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
