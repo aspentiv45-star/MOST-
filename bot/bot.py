@@ -66,19 +66,7 @@ ROUTER_CONF = os.environ.get("ROUTER_CONF", f"/etc/amnezia/amneziawg/{ROUTER_IFA
 STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/most/state.json")
 STATE_DB = os.environ.get("STATE_DB", os.path.splitext(STATE_FILE)[0] + ".sqlite3")
 ENDPOINT_HOST = os.environ["ENDPOINT_HOST"]
-RELAY_HOST = os.environ.get("RELAY_HOST", "")
-# Порт входа в Москве для «🛡 Обхода белых списков»; пусто — тот же, что у AmneziaWG основного сервера.
-# Новый порт на входе: relay.sh --to IP:50967=8054,8055=8054,50968 (старый оставить для старых файлов).
-RELAY_PORT = os.environ.get("RELAY_PORT", "")
-# Постоянный порт устройства клиента (ListenPort) — только в конфигах «🛡 Обхода» (через вход в Москве);
-# пусто — телефон берёт случайный. У «Основного» и «Игрового» порт всегда случайный.
-CLIENT_PORT = os.environ.get("CLIENT_PORT", "")
-# Со входом в РФ клиенты получают один конфиг через него: прямое подключение к
-# зарубежному серверу российские провайдеры часто режут. SEND_DIRECT=1 — выдавать и прямой.
-SEND_DIRECT = os.environ.get("SEND_DIRECT", "0") == "1"
-CLIENT_DNS = os.environ.get("CLIENT_DNS", "1.1.1.1, 1.0.0.1")
-# DNS на VPN-сервере с блокировкой рекламы (ставит adblock.sh); пусто — блокировки нет.
-ADBLOCK_DNS = os.environ.get("ADBLOCK_DNS", "")
+CLIENT_DNS = "1.1.1.1, 1.0.0.1"
 MAX_PEERS = int(os.environ.get("MAX_PEERS", "5"))
 PRICE = int(os.environ.get("PRICE", "150"))
 ROUTER_PRICE = int(os.environ.get("ROUTER_PRICE", "500"))
@@ -125,12 +113,8 @@ FULL_TUNNEL = "0.0.0.0/0, ::/0"
 # Режим «только заблокированное»: через VPN идут лишь эти сервисы, всё остальное (российские
 # сайты, банки) — напрямую с устройства. Около 100 сетей: больший список приложения Amnezia
 # обрабатывают плохо (зависания на Windows, обрыв правил на Linux, тормоза интерфейса).
-# Режимы конфига. full — весь трафик через вход в России; smart — только заблокированное;
-# game — только игры и напрямую на основной сервер, без входа в России: меньше пинг.
-MODES = {"full": "🛡 Обход белых списков", "smart": "⚡️ Основной", "game": "🎮 Игровой: телефон",
+MODES = {"smart": "⚡️ Основной", "game": "🎮 Игровой: телефон",
          "pcgame": "🎮 Игровой: ПК"}
-# pcgame — весь трафик через VPN (один IP: античиты Easy Anti-Cheat и др. не рвут соединение,
-# Discord и Telegram работают), но напрямую на основной сервер, минуя вход в России: пинг ниже.
 # Порт основного сервера для игрового режима: 443 принимает alt-port.sh (как QUIC его режут реже).
 GAME_PORT = os.environ.get("GAME_PORT", "443")
 # Порт «⚡️ Основного» (напрямую на основной сервер); по умолчанию тот же, что у игрового.
@@ -162,20 +146,13 @@ GAME_EXTRA_NETS = (
     # DNS
     "1.1.1.1/32", "1.0.0.1/32",
 )
-# Режимы, которые подключаются напрямую к основному серверу (UDP GAME_PORT), минуя вход в России:
-# меньше пинг. «Только заблокированное» тоже — выключить: SMART_DIRECT=0 в bot.env.
-# «Только заблокированное» = весь трафик через VPN, но подключение сразу к основному серверу (без входа
-# в России). Российские адреса основной сервер сам отправляет через российский выход (ru-route.sh),
-# так что банки и Госуслуги работают. Списки сервисов не нужны — ничего не устаревает.
-# Вернуть старый режим со списком сервисов: SMART_FULL=0 в bot.env.
+# При SMART_FULL=0 основной режим использует список сетей.
 SMART_FULL = os.environ.get("SMART_FULL", "1") == "1"
-DIRECT_MODES = ("game", "pcgame") + (("smart",) if os.environ.get("SMART_DIRECT", "1") == "1" else ())  # собственная сеть Supercell; адреса серверов ещё и из DNS (GAME_HOSTS)
 
 # Устройства и какой режим им подходит. На телефонах приложение AmneziaWG понимает список сетей,
 # а на iPhone иначе российские приложения не пустить мимо VPN. AmneziaVPN на компьютере
 # список игнорирует (macOS) или зависает на нём (Windows) — там весь трафик.
 OS_NAMES = {"ios": "🍏 iPhone / iPad", "android": "🤖 Android", "pc": "💻 Компьютер"}
-SMART_OS = ("ios", "android")
 
 SMART_NETS = (
     *split.FORCE_VPN,  # Telegram, Meta, основные сети Google, X
@@ -272,15 +249,13 @@ HELP_TEXT = (
 
 # Подробные инструкции для клиентов — открываются кнопками из «❓ Как подключить».
 MODE_TEXT = (
-    "⚡️ Основной — всё через VPN сразу в Нидерланды: быстрее всего. Российские сайты и приложения "
-    "(банки, Госуслуги) VPN сам отправляет через Россию. Выбирайте его.\n\n"
-    "🛡 Обход белых списков — то же самое, но через сервер в Москве. Для случаев, когда оператор "
-    "режет зарубежные адреса (ограничения мобильного интернета, «белые списки») и «Основной» не подключается.\n\n"
-    "🎮 Игровой — минимальный пинг:\n"
+    ("⚡️ Основной — весь трафик через сервер в Нидерландах.\n\n" if SMART_FULL else
+     "⚡️ Основной — выбранные сервисы через сервер в Нидерландах.\n\n")
+    + "🎮 Игровой — минимальный пинг:\n"
     "• телефон: игры (Brawl Stars, Roblox, CoD Mobile, Pokémon GO, Fortnite и др.) + Telegram, Discord и YouTube; "
     "App Store и Google Play — напрямую, чтобы игры качались быстро;\n"
     "• ПК: всё через VPN, кроме Steam, CS2, Dota 2, Faceit и российских сайтов.\n\n"
-    "Не подключается «Основной» или «Игровой» — выберите «Обход белых списков»."
+    "Если не открывается сайт, попробуйте основной режим."
 )
 
 # Список для клиентов: что идёт через VPN в режиме «только заблокированное».
@@ -343,9 +318,8 @@ GUIDES = {
         f"1. Проверьте срок в «{BTN_LIST}» (🟢 — активен).\n"
         "2. Выключите и включите VPN, закройте другие VPN.\n"
         "3. Скачайте конфиг заново и замените старый.\n"
-        "4. Не открывается какой-то сайт — выключите «🛡 Реклама».\n"
-        "5. Не подключается «Основной» или «Игровой» — выберите «Обход белых списков».\n"
-        "6. Один конфиг — одно устройство.\n\n"
+        "4. Выберите «Основной», скачайте и импортируйте обновлённый конфиг.\n"
+        "5. Один конфиг — одно устройство.\n\n"
         f"Не помогло — «{BTN_SUPPORT}»."
     ),
 }
@@ -690,10 +664,8 @@ def create_peer(state, uid, until, kind="device"):
     if kind not in ROUTER_KINDS:
         u = state["users"].get(str(uid), {})
         peer["op"] = u.get("op")
-        # Режим под устройство: на телефонах через VPN только заблокированное, на компьютере — всё.
         peer["os"] = u.get("os")
-        if u.get("os") in SMART_OS or SMART_FULL:  # «Основной» — весь трафик, подходит и компьютеру
-            peer["mode"] = "smart"
+        peer["mode"] = "smart"
     peer["ip"] = next_free_ip(state, server_params(peer_iface(peer)[1]))
     state["peers"][pub] = peer
     return pub, peer
@@ -735,31 +707,18 @@ def obfs_params(peer, params):
     return params
 
 
-def ads_blocked(peer):
-    """Блокируется ли реклама у конфига: DNS с блокировкой есть, клиент её не выключал.
-    В игровом режиме и у роутеров — обычный DNS (у них он не идёт через VPN или настраивается иначе)."""
-    return (bool(ADBLOCK_DNS) and peer.get("ads") != "off" and mode_of(peer) != "game"
-            and peer.get("kind") not in ROUTER_KINDS)
-
-
 def client_conf(peer, params, host, port=None):
     allowed = (router_allowed_ips(host) if peer.get("kind") in ROUTER_KINDS else
                (FULL_TUNNEL if SMART_FULL else smart_allowed_ips()) if mode_of(peer) == "smart" else
                smart_allowed_ips(game_only=True) if mode_of(peer) == "game" else
                PCGAME_NETS[0] if mode_of(peer) == "pcgame" and PCGAME_NETS[0] else allowed_ips())
-    # DNS с блокировкой — на VPN-сервере, запросы к нему должны идти через VPN. В списках сетей
-    # («только заблокированное», игровой ПК, раздельный туннель) локальные адреса 10.x вырезаны — добавляем.
-    if ads_blocked(peer) and "0.0.0.0/0" not in allowed:
-        allowed += f",{ADBLOCK_DNS}/32"
     lines = [
         "[Interface]",
         f"PrivateKey = {peer['priv']}",
         f"Address = {peer['ip']}/32",
-        f"DNS = {ADBLOCK_DNS if ads_blocked(peer) else CLIENT_DNS}",
+        f"DNS = {CLIENT_DNS}",
         "MTU = 1280",
     ]
-    if CLIENT_PORT and peer.get("kind") not in ROUTER_KINDS and RELAY_HOST and host == RELAY_HOST:
-        lines.append(f"ListenPort = {CLIENT_PORT}")
     lines += [f"{k} = {v}" for k, v in obfs_params(peer, params).items()]
     lines += [
         "",
@@ -930,12 +889,10 @@ async def refresh_pcgame():
     for asn in VALVE_ASNS:
         direct += [n for n in await asyncio.to_thread(split.fetch_asn_prefixes, asn) if n.version == 4]
     direct += [ipaddress.ip_network(f"{ip}/32") for ip in await resolve(PC_DIRECT_HOSTS)]
-    # Адреса наших серверов — мимо туннеля, иначе подключение к ним уйдёт в сам туннель.
-    for host in (ENDPOINT_HOST, RELAY_HOST):
-        try:
-            direct.append(ipaddress.ip_network(f"{host}/32"))
-        except ValueError:
-            pass
+    try:
+        direct.append(ipaddress.ip_network(f"{ENDPOINT_HOST}/32"))
+    except ValueError:
+        pass
     force = [*split.FORCE_VPN, *(n for n in CLOUDFLARE_NETS if ":" not in n), *DISCORD_NETS]
     for asn in SPOTIFY_ASNS:
         force += [str(n) for n in await asyncio.to_thread(split.fetch_asn_prefixes, asn) if n.version == 4]
@@ -1033,7 +990,7 @@ async def dynamic_loop():
 
 
 def mode_of(peer):
-    return peer.get("mode") if peer.get("mode") in MODES else "full"
+    return peer.get("mode") if peer.get("mode") in MODES else "smart"
 
 
 def smart_allowed_ips(game_only=False):
@@ -1141,17 +1098,10 @@ def qr_png(text):
 
 def peer_variants(peer):
     """Файлы конфига: имя, адрес и порт подключения."""
-    # Имя файла становится именем туннеля; на iOS оно не длиннее 15 символов.
-    if mode_of(peer) in DIRECT_MODES and peer.get("kind") not in ROUTER_KINDS:
-        # Игровой режим — напрямую на основной сервер, минуя вход в России.
-        return [(f"{file_base(peer)}.conf", ENDPOINT_HOST, SMART_PORT if mode_of(peer) == "smart" else GAME_PORT)]
-    if RELAY_HOST:
-        port = RELAY_PORT if RELAY_PORT and peer.get("kind") not in ROUTER_KINDS else None
-        variants = [(f"{file_base(peer)}.conf", RELAY_HOST, port)]
-        if SEND_DIRECT:
-            variants.append((f"{file_base(peer)}-nl.conf", ENDPOINT_HOST, None))
-        return variants
-    return [(f"{file_base(peer)}.conf", ENDPOINT_HOST, None)]
+    port = None
+    if peer.get("kind") not in ROUTER_KINDS:
+        port = SMART_PORT if mode_of(peer) == "smart" else GAME_PORT
+    return [(f"{file_base(peer)}.conf", ENDPOINT_HOST, port)]
 
 
 def peer_pub(peer):
@@ -1187,7 +1137,7 @@ async def show_card(query, pub, note=""):
 
 
 async def show_download(query, pub, note=""):
-    """Экран «скачать новый файл» в том же сообщении — после смены режима, оператора, рекламы."""
+    """Экран «скачать новый файл» в том же сообщении — после смены режима, оператора."""
     p = load_state()["peers"].get(pub)
     if not p:
         return
@@ -1268,8 +1218,8 @@ async def notify_stale_smart():
 
 # «📦 Все режимы сразу»: по файлу на режим — в приложении это отдельные туннели, клиент переключается
 # между ними сам. Ключ у всех один (это тот же конфиг), поэтому включать можно только один туннель.
-ALL_MODES = {"smart": "osn", "full": "obhod", "game": "game"}
-ALL_MODES_PC = {"smart": "osn", "full": "obhod", "pcgame": "game"}
+ALL_MODES = {"smart": "osn", "game": "game"}
+ALL_MODES_PC = {"smart": "osn", "pcgame": "game"}
 
 
 def all_modes_buttons(pub):
@@ -1444,7 +1394,7 @@ def router_requirements(target):
 
 def router_help(peer, params):
     if peer_iface(peer)[0] == ROUTER_IFACE:
-        text = client_conf(peer, params, RELAY_HOST or ENDPOINT_HOST)
+        text = client_conf(peer, params, ENDPOINT_HOST)
         fields = dict(line.split(" = ", 1) for line in text.splitlines() if " = " in line)
         host, _, port = fields["Endpoint"].rpartition(":")
         return (
@@ -2317,9 +2267,6 @@ def config_card(state, pub, p, back=True):
                                           callback_data=f"opc:{pub}")])
     if p.get("kind") not in ROUTER_KINDS:
         rows.append([InlineKeyboardButton(f"🔀 Режим: {MODES[mode_of(p)]}", callback_data=f"mode:{pub}")])
-    if ADBLOCK_DNS and p.get("kind") not in ROUTER_KINDS and mode_of(p) != "game":
-        rows.append([InlineKeyboardButton("🛡 Реклама: " + ("блокируется" if ads_blocked(p) else "не блокируется"),
-                                          callback_data=f"ads:{pub}")])
     rows.append([InlineKeyboardButton("🗑 Удалить", callback_data=f"del:{pub}")])
     if back:
         rows.append([InlineKeyboardButton("⬅️ Все конфиги", callback_data="cfgl:")])
@@ -2576,6 +2523,9 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action == "rsn":
         await query.edit_message_text("Хорошо, ваши конфиги остаются как есть.")
         return
+    if action in ("rsy", "rsp", "mset") and arg.partition(":")[0] == "full":
+        await query.edit_message_text("Этот режим отключён. Откройте «Мои конфиги» и скачайте основной режим.")
+        return
     if action in ("rsy", "rsp") and arg.partition(":")[0] in MODES:
         mode, _, pub = arg.partition(":")
         mine = device_peers(load_state(), uid)
@@ -2678,10 +2628,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if not p or p["user"] != str(uid) or mode not in MODES:
                 await query.edit_message_text("Конфиг не найден.")
                 return
-            if mode == "full":
-                p.pop("mode", None)
-            else:
-                p["mode"] = mode
+            p["mode"] = mode
             save_state(state)
         await show_download(query, pub, f"✅ Режим: {MODES[mode]}."
                             + (" Работают игры, Telegram, Discord и YouTube." if mode == "game" else
@@ -2913,14 +2860,12 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(await check_peer(arg, peer), reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("🔄 Ещё раз", callback_data=f"png:{arg}"), back_button(arg)]]))
     elif action == "mode":
-        # Три кнопки: весь трафик, только заблокированное, игровой; игровой — дальше телефон или ПК.
         cur = mode_of(peer)
         mark = lambda on: "✅ " if on else ""
         await query.edit_message_text(
             f"🔀 {html.escape(title(peer))}: сейчас «{MODES[cur]}».\n\n" + MODE_TEXT + ("" if SMART_FULL else "\n\n" + SMART_LIST),
             parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(mark(cur == "smart") + MODES["smart"], callback_data=f"mset:smart:{arg}")],
-                [InlineKeyboardButton(mark(cur == "full") + MODES["full"], callback_data=f"mset:full:{arg}")],
                 [InlineKeyboardButton(mark(cur in ("game", "pcgame")) + "🎮 Игровой", callback_data=f"mgame:{arg}")],
                 [back_button(arg)],
             ]))
@@ -2936,20 +2881,11 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         mark = lambda on: "✅ " if on else ""
         await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(mark(cur == "smart") + MODES["smart"], callback_data=f"mset:smart:{arg}")],
-            [InlineKeyboardButton(mark(cur == "full") + MODES["full"], callback_data=f"mset:full:{arg}")],
             [InlineKeyboardButton(mark(cur in ("game", "pcgame")) + "🎮 Игровой", callback_data=f"mgame:{arg}")],
             [back_button(arg)],
         ]))
     elif action == "ads":
-        async with lock:
-            state = load_state()
-            p = state["peers"].get(arg)
-            if p.get("ads") == "off":
-                p.pop("ads")
-            else:
-                p["ads"] = "off"
-            save_state(state)
-        await show_download(query, arg, "✅ Реклама " + ("блокируется." if ads_blocked(p) else "не блокируется."))
+        await show_card(query, arg, "DNS-фильтр отключён. Скачайте обновлённый конфиг.")
     elif action == "opc":
         buttons = op_picker("ops", f":{arg}")
         await query.edit_message_text(f"📶 {title(peer)}: какой у вас оператор?", reply_markup=InlineKeyboardMarkup(
@@ -4705,12 +4641,6 @@ async def server_status():
              f"Процессор {cpu}% · память {mem_pct}% · диск {disk_pct}%",
              f"Канал сейчас: ↓{down:.0f} ↑{up:.0f} Мбит/с · с запуска сервера {total_gb:.0f} ГБ"]
 
-    if RELAY_HOST:
-        rping = await ping_host(RELAY_HOST)
-        lines += ["", f"🇷🇺 Вход ({RELAY_HOST})",
-                  f"🟢 отвечает · пинг {rping} мс" if rping is not None else "🔴 не отвечает на пинг"]
-        if rping is None:
-            problems.append(f"вход {RELAY_HOST} не отвечает")
     if os.path.exists(os.path.join(os.path.dirname(CONF), "awg1.conf")):
         tping = await ping_host("10.66.0.1") if await unit_active("awg-quick@awg1") else None
         lines.append(f"🟢 туннель для российских сайтов работает · {tping} мс" if tping is not None else
@@ -4720,11 +4650,6 @@ async def server_status():
         else:
             loss, _ = await tunnel_loss(15)
             lines.append(f"    потери в туннеле: {loss:.0f}% · порт {tunnel_endpoint()[1]}")
-    if ADBLOCK_DNS:
-        ok = await unit_active("dnsmasq")
-        lines += ["", "🛡 Блокировка рекламы: " + ("работает" if ok else "🔴 не работает")]
-        if not ok:
-            problems.append("DNS с блокировкой рекламы не работает — у клиентов с ней не открываются сайты")
     return "\n".join(lines), problems
 
 
@@ -4904,8 +4829,7 @@ async def resend_confirm(update, ctx):
         "• Режим — клиент ответит «Пользуюсь» / «Не пользуюсь» и получит конфиг этого режима.\n"
         "• Все сразу — кнопка на каждый конфиг клиента, файл по нажатию.",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(MODES["smart"], callback_data="resend:m:smart"),
-             InlineKeyboardButton(MODES["full"], callback_data="resend:m:full")],
+            [InlineKeyboardButton(MODES["smart"], callback_data="resend:m:smart")],
             [InlineKeyboardButton(MODES["game"], callback_data="resend:m:game"),
              InlineKeyboardButton(MODES["pcgame"], callback_data="resend:m:pcgame")],
             [InlineKeyboardButton("📦 Все сразу", callback_data="resend:yes")],
