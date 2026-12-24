@@ -254,7 +254,7 @@ MODE_TEXT = (
     + "🎮 Игровой — минимальный пинг:\n"
     "• телефон: игры (Brawl Stars, Roblox, CoD Mobile, Pokémon GO, Fortnite и др.) + Telegram, Discord и YouTube; "
     "App Store и Google Play — напрямую, чтобы игры качались быстро;\n"
-    "• ПК: через VPN — адреса Discord, Roblox и DNS. Остальной трафик, включая CS2, Dota 2, Valorant и Steam, идёт напрямую.\n\n"
+    "• ПК: через VPN — сети Discord, включая голос, Roblox и DNS. По умолчанию игры и Steam идут напрямую. Часть адресов общая с другими сервисами.\n\n"
     "Если не открывается сайт, попробуйте основной режим."
 )
 
@@ -874,12 +874,28 @@ TIKTOK_IPS = set()
 
 
 # ПК: по умолчанию игра и загрузки идут напрямую. Сервер MOST маршрутизирует только IPv4.
-# Для голоса Discord используем сеть 66.22, для веб-клиента и шлюза — узкие группы
-# наблюдаемых адресов .232–235, а не весь Cloudflare (на нём также работает FACEIT).
-PC_DISCORD = ("66.22.192.0/18", *(f"162.159.{i}.232/30" for i in range(128, 139)))
+# Веб-шлюз Discord не сообщает через DNS, какой UDP-сервер назначат каналу.
+# Cloudflare RTC: discord.com/blog/how-we-moved-discord-voice-to-the-edge
+# и github.com/GhostRooter0953/discord-voice-ips/issues/28.
+# Региональные адреса сверены с данными Maks-gaming/discord-servers,
+# 1andrevich/Re-filter-lists и www.gstatic.com/ipranges/cloud.json.
+# У провайдеров общие сети. Не заворачиваем весь Cloudflare или Google в VPN.
+PC_DISCORD_RTC = (
+    "104.29.0.0/16", "66.22.192.0/18", "172.65.202.19/32", "5.200.14.249/32",
+    "138.128.137.36/30", "138.128.140.244/30", "138.128.140.248/30", "138.128.140.252/31",
+    # Финляндия, Нидерланды, Германия, Польша, Испания и Италия
+    "35.217.0.0/18", "35.214.128.0/17", "35.207.64.0/18", "35.207.128.0/18",
+    "34.0.240.0/20", "34.0.192.0/19", "35.219.224.0/19",
+    # Другие регионы, в том числе каналы с ручным выбором сервера
+    "34.0.48.0/20", "34.0.64.0/19", "34.0.128.0/19", "34.4.28.170/32", "34.4.29.239/32",
+    "35.207.209.40/32", "35.212.0.0/17", "35.213.0.0/16", "35.215.64.0/18",
+    "35.215.128.0/17", "35.216.0.0/17",
+)
+PC_DISCORD = (*PC_DISCORD_RTC, *(f"162.159.{i}.232/30" for i in range(128, 139)))
 PC_ROBLOX = (*ROBLOX_SEED, "103.140.28.0/23", "141.193.3.0/24", "205.201.62.0/24")
 PC_HOSTS = ("discord.com", "discord.gg", "gateway.discord.gg", "cdn.discordapp.com",
             "media.discordapp.net", "discord.media", "updates.discord.com", "discordapp.com",
+            "finland14000.discord.gg", "finland14147.discord.gg",
             "www.roblox.com", "auth.roblox.com", "games.roblox.com", "assetdelivery.roblox.com")
 PC_HOST_IPS = {}
 
@@ -2644,7 +2660,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             save_state(state)
         await show_download(query, pub, f"✅ Режим: {MODES[mode]}."
                             + (" Работают игры, Telegram, Discord и YouTube." if mode == "game" else
-                               " Discord, Roblox и DNS — через VPN. Остальной трафик идёт напрямую. Для ПК импортируйте файл в AmneziaWG." if mode == "pcgame" else ""))
+                               " Сети Discord, включая голос, Roblox и DNS — через VPN. На ПК импортируйте файл в AmneziaWG и перезапустите Discord." if mode == "pcgame" else ""))
         return
 
     if action == "ops":
