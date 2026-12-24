@@ -26,11 +26,20 @@ class PCGame(unittest.TestCase):
     def test_cold_start(self):
         allowed = bot.pcgame_allowed_ips(bot.ENDPOINT_HOST)
         self.assertNotIn("/0", allowed)
-        self.assertLess(len(allowed.split(",")), 30)
+        self.assertLess(len(allowed.split(",")), 60)
         for ip in ("66.22.245.1", "162.159.135.234", "128.116.48.3", "1.1.1.1", "1.0.0.1"):
             self.assertTrue(via_vpn(ip, allowed), ip)
         for ip in ("155.133.248.1", "162.254.197.1", "162.249.72.1", "162.159.135.100",
                    "104.16.0.1", "8.8.8.8", "192.168.1.1", "2606:4700::1111"):
+            self.assertFalse(via_vpn(ip, allowed), ip)
+
+    def test_rtc_regions_without_dns(self):
+        allowed = bot.pcgame_allowed_ips(bot.ENDPOINT_HOST)
+        for ip in ("35.217.20.191", "35.217.52.126", "35.214.171.28", "104.29.1.1",
+                   "35.213.129.2", "138.128.140.249", "34.0.48.1", "35.216.1.1"):
+            self.assertTrue(via_vpn(ip, allowed), ip)
+        for ip in ("104.28.1.1", "104.30.1.1", "35.217.64.1", "35.214.127.255",
+                   "34.0.224.1", "35.192.1.1", "35.207.1.1", "172.65.202.18"):
             self.assertFalse(via_vpn(ip, allowed), ip)
 
     def test_no_route_to_endpoint(self):
