@@ -8,15 +8,15 @@ test -f bot.py && test -f split.py && test -x venv/bin/python || {
     exit 1
 }
 dir=$(mktemp -d /opt/most/pc-update.XXXXXXXX)
-base=https://raw.githubusercontent.com/aspentiv45-star/MOST-/db9c256831cae76caa85afb52a9794e58a542a1b/bot
+base=https://raw.githubusercontent.com/aspentiv45-star/MOST-/fd5d9ea6bcdc3bde7b515fa7f2dd18e6fb777951/bot
 for file in bot.py test_pcgame.py; do
     curl -fsSL --retry 2 --max-time 45 "$base/$file" -o "$dir/$file"
 done
 (
     cd "$dir"
     sha256sum -c <<'HASHES'
-aa40cf9809f196870bffa794e935cf67c36cb7874124ca8e662986f918280501  bot.py
-1b4ded881b371161ac31961205aacf6f7166aea5483942b35e26683e59c02bda  test_pcgame.py
+996c8d281d7c3e39f543ed747046d02bdf046b8085e0afebd53fa2320133fdea  bot.py
+f39434f031342971135059ec2aad9217d88283f9767e4adca020731d7848733f  test_pcgame.py
 HASHES
 )
 cp split.py "$dir/"
@@ -27,7 +27,7 @@ cp -p bot.py "$dir/staged"
 cat "$dir/bot.py" > "$dir/staged"
 mv -f "$dir/staged" bot.py
 if systemctl restart most-bot && sleep 5 && systemctl is-active --quiet most-bot; then
-    echo 'MOST обновлён. В боте выберите «Игровой» → «Для ПК» и импортируйте новый файл в AmneziaWG.'
+    echo 'MOST обновлён. В боте выберите «Игровой» → «Для ПК» и импортируйте новый файл в AmneziaWG. Перезапустите Discord.'
 else
     echo 'Бот не запустился. Возвращаю предыдущую версию.'
     cp -p "$dir/previous.py" "$dir/restore"
