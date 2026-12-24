@@ -254,7 +254,7 @@ MODE_TEXT = (
     + "🎮 Игровой — минимальный пинг:\n"
     "• телефон: игры (Brawl Stars, Roblox, CoD Mobile, Pokémon GO, Fortnite и др.) + Telegram, Discord и YouTube; "
     "App Store и Google Play — напрямую, чтобы игры качались быстро;\n"
-    "• ПК: всё через VPN, кроме Steam, CS2, Dota 2, Faceit и российских сайтов.\n\n"
+    "• ПК: через VPN — адреса Discord, Roblox и DNS. Остальной трафик, включая CS2, Dota 2, Valorant и Steam, идёт напрямую.\n\n"
     "Если не открывается сайт, попробуйте основной режим."
 )
 
@@ -711,7 +711,7 @@ def client_conf(peer, params, host, port=None):
     allowed = (router_allowed_ips(host) if peer.get("kind") in ROUTER_KINDS else
                (FULL_TUNNEL if SMART_FULL else smart_allowed_ips()) if mode_of(peer) == "smart" else
                smart_allowed_ips(game_only=True) if mode_of(peer) == "game" else
-               PCGAME_NETS[0] if mode_of(peer) == "pcgame" and PCGAME_NETS[0] else allowed_ips())
+               pcgame_allowed_ips(host) if mode_of(peer) == "pcgame" else allowed_ips())
     lines = [
         "[Interface]",
         f"PrivateKey = {peer['priv']}",
@@ -829,7 +829,7 @@ TIKTOK_HOSTS = ("www.tiktok.com", "m.tiktok.com", "api.tiktokv.com", "api16-norm
                 "api16-normal-c-alisg.tiktokv.com", "api22-normal-c-alisg.tiktokv.com",
                 "api16-normal-useast5.tiktokv.us", "log.tiktokv.com", "mon.tiktokv.com")
 TIKTOK_NETS = set(TIKTOK_SEED)
-# Roblox (в России заблокирован) — его собственные сети, только для игрового режима на телефонах.
+# Собственные сети Roblox обновляются раз в сутки.
 ROBLOX_ASNS = (22697,)
 ROBLOX_SEED = ("128.116.0.0/17",)
 ROBLOX_NETS = set(ROBLOX_SEED)
@@ -873,36 +873,49 @@ SMART_IPS = set()
 TIKTOK_IPS = set()
 
 
-# «🎮 Игровой для ПК»: всё через VPN напрямую в Нидерланды, КРОМЕ того, что работает из России и с
-# российским IP лучше: Steam, CS2, Dota 2 (сети Valve), Faceit, КиберШок, Яндекс Музыка и всё российское.
-# Discord, Spotify, Cloudflare, Telegram, Meta, Google — всегда через VPN.
-VALVE_ASNS = (32590,)
-SPOTIFY_ASNS = (8403,)
-PC_DIRECT_HOSTS = ("faceit.com", "api.faceit.com", "www.faceit.com", "faceit-client.faceit-cdn.net",
-                   "cybershoke.net", "music.yandex.ru", "music.yandex.net")
-DISCORD_NETS = ("66.22.192.0/18", "138.128.136.0/21", "162.159.128.0/19", "162.245.208.0/21")
-PCGAME_NETS = [""]  # готовый список AllowedIPs; пусто — пока не собран, тогда весь трафик
+# ПК: по умолчанию игра и загрузки идут напрямую. Сервер MOST маршрутизирует только IPv4.
+# Для голоса Discord используем сеть 66.22, для веб-клиента и шлюза — узкие группы
+# наблюдаемых адресов .232–235, а не весь Cloudflare (на нём также работает FACEIT).
+PC_DISCORD = ("66.22.192.0/18", *(f"162.159.{i}.232/30" for i in range(128, 139)))
+PC_ROBLOX = (*ROBLOX_SEED, "103.140.28.0/23", "141.193.3.0/24", "205.201.62.0/24")
+PC_HOSTS = ("discord.com", "discord.gg", "gateway.discord.gg", "cdn.discordapp.com",
+            "media.discordapp.net", "discord.media", "updates.discord.com", "discordapp.com",
+            "www.roblox.com", "auth.roblox.com", "games.roblox.com", "assetdelivery.roblox.com")
+PC_HOST_IPS = {}
 
 
 async def refresh_pcgame():
-    direct = []
-    for asn in VALVE_ASNS:
-        direct += [n for n in await asyncio.to_thread(split.fetch_asn_prefixes, asn) if n.version == 4]
-    direct += [ipaddress.ip_network(f"{ip}/32") for ip in await resolve(PC_DIRECT_HOSTS)]
+    # При ошибке одного имени сохраняем его прошлые адреса. Ограничиваем размер файла.
+    answers = await asyncio.gather(*(resolve((h,), 6) for h in PC_HOSTS))
+    for host, ips in zip(PC_HOSTS, answers):
+        public = {str(ip) for ip in map(ipaddress.IPv4Address, ips)
+                  if ip.is_global and not ip.is_multicast}
+        if public:
+            PC_HOST_IPS[host] = public
+
+
+def pcgame_allowed_ips(host):
+    """Только адреса сервисов, даже до первого обновления DNS и при недоступности RIPE."""
+    # DNS, назначенные интерфейсу AmneziaWG, должны быть достижимы через него.
+    nets = [ipaddress.IPv4Network(n) for n in (*PC_DISCORD, *PC_ROBLOX, *CLIENT_DNS.split(", "))]
+    for prefix in ROBLOX_NETS:
+        network = ipaddress.ip_network(prefix)
+        if network.version == 4 and network.prefixlen >= 16 and network.is_global:
+            nets.append(network)
+    nets.extend(ipaddress.IPv4Network(ip) for ips in PC_HOST_IPS.values() for ip in ips)
+    routes = list(ipaddress.collapse_addresses(nets))
     try:
-        direct.append(ipaddress.ip_network(f"{ENDPOINT_HOST}/32"))
-    except ValueError:
-        pass
-    force = [*split.FORCE_VPN, *(n for n in CLOUDFLARE_NETS if ":" not in n), *DISCORD_NETS]
-    for asn in SPOTIFY_ASNS:
-        force += [str(n) for n in await asyncio.to_thread(split.fetch_asn_prefixes, asn) if n.version == 4]
-    ru = await asyncio.to_thread(split.fetch_ru_networks)
-    # Valve, Faceit и т. п. не должны попасть в «через VPN» из-за принудительных сетей (Cloudflare):
-    # то, что пересекается с ними, остаётся через VPN — так решил клиент («Cloudflare через VPN»).
-    nets = await asyncio.to_thread(split.tunnel_networks, ru + direct, 800, force)
-    PCGAME_NETS[0] = ",".join(map(str, nets)) + ",::/0"
-    log.info("игровой режим ПК: %d сетей через VPN (мимо: %d сетей Valve/Faceit и российские)",
-             len(nets), len(direct))
+        endpoint = ipaddress.IPv4Network(f"{host}/32")
+    except ValueError:  # адрес сервера задан доменным именем
+        return ",".join(map(str, routes))
+    # Пакеты к самому серверу должны идти напрямую.
+    result = []
+    for net in routes:
+        if endpoint.subnet_of(net):
+            result.extend(net.address_exclude(endpoint))
+        else:
+            result.append(net)
+    return ",".join(map(str, sorted(result)))
 
 
 async def resolve(hosts, per_host=None):
@@ -918,9 +931,13 @@ async def resolve(hosts, per_host=None):
 
 
 async def dynamic_loop():
-    """Раз в 6 часов: адреса игр и TikTok по DNS; раз в сутки: сети TikTok из RIPEstat."""
+    """Раз в 6 часов: адреса Discord, игр и TikTok по DNS; раз в сутки: сети TikTok из RIPEstat."""
     rounds = 0
     while True:
+        try:
+            await refresh_pcgame()
+        except Exception:
+            log.exception("не удалось обновить адреса Discord и Roblox")
         for hosts, target in ((GAME_HOSTS, GAME_IPS),) + (() if SMART_FULL else ((TIKTOK_HOSTS, TIKTOK_IPS),)):
             found = await resolve(hosts)
             if target is GAME_IPS:
@@ -980,11 +997,6 @@ async def dynamic_loop():
                 ROBLOX_NETS.update(ROBLOX_SEED)
                 ROBLOX_NETS.update(str(n) for n in v4 + v6)
                 log.info("Roblox: взято %d сетей из %d", len(v4) + len(v6), len(nets))
-        if rounds % 4 == 0:
-            try:
-                await refresh_pcgame()
-            except Exception as e:
-                log.warning("список для игрового режима ПК не собрался: %s", e)
         rounds += 1
         await asyncio.sleep(6 * 3600)
 
@@ -2632,7 +2644,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             save_state(state)
         await show_download(query, pub, f"✅ Режим: {MODES[mode]}."
                             + (" Работают игры, Telegram, Discord и YouTube." if mode == "game" else
-                               " zapret на время VPN выключите." if mode == "pcgame" else ""))
+                               " Discord, Roblox и DNS — через VPN. Остальной трафик идёт напрямую. Для ПК импортируйте файл в AmneziaWG." if mode == "pcgame" else ""))
         return
 
     if action == "ops":
