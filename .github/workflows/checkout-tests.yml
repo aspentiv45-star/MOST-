@@ -1,0 +1,21 @@
+name: MOST checkout tests
+on:
+  push:
+    branches: [most-web-checkout]
+    paths:
+      - 'bot/**'
+      - '.github/workflows/checkout-tests.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install -r bot/requirements.txt
+      - run: node --check bot/checkout/app.js
+      - run: python3 bot/test_checkout.py -v
+      - run: python3 bot/test_pcgame.py -v
