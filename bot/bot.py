@@ -19,6 +19,7 @@ import ipaddress
 import json
 import logging
 import os
+import sys
 import random
 import secrets
 import re
@@ -3111,10 +3112,19 @@ async def check_peer(pub, peer):
     return text + f"Пинг до сервера: {ms} мс ({grade}), потери: {loss}"
 
 
-async def grant(uid, target, days, paid=True):
+async def grant(uid, target, days, paid=True, *, web_order=None):
     """Выдаёт новый конфиг или продлевает имеющийся и отправляет клиенту. Возвращает текст итога."""
     async with lock:
         state = load_state()
+        if web_order is not None:
+            from checkout import permitted, targets
+            order = state.get("web_orders", {}).get(web_order)
+            if not order or order["status"] != "pending":
+                return "duplicate"
+            if ((order["user"], order["target"], order["days"]) != (uid, target, days)
+                    or not permitted(sys.modules[__name__], state, uid)
+                    or target not in {t for t, _, _ in targets(sys.modules[__name__], state, uid)}):
+                return "review"
         old_state = json.loads(json.dumps(state))
         state["users"].setdefault(str(uid), {"name": str(uid)})["approved"] = True
         if target in KIND_BY_TARGET:
@@ -3127,6 +3137,14 @@ async def grant(uid, target, days, paid=True):
             peer["warned"] = 0
             if paid:
                 peer["paid"] = True  # после оплаты пометка «пробный период» уходит
+        if web_order is not None:
+            pid = str(state["next_payment"])
+            state["next_payment"] += 1
+            state["payments"][pid] = dict(user=str(uid), target=target, status="approved",
+                                          price=order["price"], via="mulenpay", days=days,
+                                          web_order=web_order, created=int(time.time()))
+            order.update(status="done", expiry=fmt_date(peer["until"]), paid=time.time(), payment=pid)
+            order.pop("url", None)
         apply_or_rollback(state, old_state)
         save_state(state)
 
@@ -6058,6 +6076,11 @@ def build_admin_app():
 async def amain():
     global USER_BOT, ADMIN_BOT
     user_app, admin_app = build_user_app(), build_admin_app()
+    cabinet = None
+    if os.environ.get("MOST_PAY_ORIGIN"):
+        from checkout import Cabinet, Mulen
+        cabinet = Cabinet(sys.modules[__name__], Mulen(os.environ))
+        user_app.add_handler(CommandHandler("webcode", cabinet.code, filters=filters.ChatType.PRIVATE), group=-2)
     async with user_app, admin_app:
         USER_BOT, ADMIN_BOT = user_app.bot, admin_app.bot
         ICON_IDS.update(load_state()["settings"].get("icons", {}))
@@ -6087,6 +6110,8 @@ async def amain():
                  asyncio.create_task(waiting_loop()), asyncio.create_task(backup_loop()),
                  asyncio.create_task(ckassa_loop())]
 
+        if cabinet:
+            tasks.append(asyncio.create_task(cabinet.run()))
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -6095,6 +6120,7 @@ async def amain():
 
         for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         for app in (user_app, admin_app):
             await app.updater.stop()
             await app.stop()
