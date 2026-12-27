@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MOST VPN · Подписка</title>
+<link rel="stylesheet" href="/pay/style.css">
+<main>
+<header><strong><svg viewBox="0 0 36 28" aria-hidden="true"><path d="M3 25V5l15 16L33 5v20" fill="none" stroke="currentColor" stroke-width="5"/></svg> MOST VPN</strong><button class="link" id="logout" hidden>Выйти</button></header>
+<div id="demo" hidden>Тестовая оплата · Деньги не списываются</div>
+<section id="login">
+<h1>Моя подписка</h1>
+<p>Откройте личный чат с ботом MOST и отправьте команду <b>/webcode</b>. Код действует 5 минут.</p>
+<form id="signin">
+<label for="code">Одноразовый код</label>
+<input id="code" autocomplete="one-time-code" maxlength="24" required placeholder="Код из Telegram">
+<button>Войти</button>
+</form>
+<p class="small">Никому не сообщайте код. Приватный ключ VPN для входа не нужен.</p>
+</section>
+<section id="checkout" hidden>
+<h1>Подписка</h1>
+<form id="order">
+<label for="target">Что оплатить</label>
+<select id="target"></select><p id="expiry"></p>
+<fieldset><legend>Срок доступа</legend><div id="options"></div></fieldset>
+<label for="email">Почта для платёжного провайдера</label>
+<input id="email" type="email" maxlength="254" autocomplete="email" required placeholder="mail@example.com">
+<label class="consent"><input type="checkbox" required><span>Принимаю <a href="/offer.html" target="_blank" rel="noopener">оферту</a> и условия <a href="/privacy.html" target="_blank" rel="noopener">обработки данных</a>.</span></label>
+<button id="buy">Продолжить</button>
+<p class="small">Разовая оплата без автосписаний. Выберите доступный способ на странице платёжного провайдера. После оплаты бот отправит подтверждение в Telegram.</p>
+</form>
+</section>
+<section id="result" hidden aria-live="polite">
+<h1 id="heading"></h1><p id="summary"></p>
+<a class="button" id="open" target="_blank" rel="noopener noreferrer" hidden>Перейти к оплате ↗</a>
+<button id="verify" class="link">Проверить оплату</button>
+<button id="back" class="link">К подпискам</button>
+</section>
+<p id="error" role="alert"></p>
+<footer>Поддержка · <a href="/contacts.html">Контакты</a> · <a href="/refund.html">Возврат</a></footer>
+</main><script src="/pay/app.js"></script>
+</html>
