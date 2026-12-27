@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MOST VPN · Подписка</title>
+<style>*{box-sizing:border-box}body{margin:0;background:#f3f5fa;color:#172447;font:16px/1.48 system-ui,sans-serif}
+main{width:min(100%,550px);padding:24px;margin:2vh auto}header,header strong,.plan{display:flex;align-items:center;justify-content:space-between}header strong{gap:10px;font-size:21px;letter-spacing:-.7px}svg{width:32px;color:#245ce7}
+section{background:white;border:1px solid #dfe5f1;border-radius:22px;padding:clamp(18px,5vw,32px);margin:24px 0 14px;box-shadow:0 12px 40px #1f36750a}h1{font-size:30px;letter-spacing:-1px;margin:0 0 18px;line-height:1.2}
+p,footer{color:#52607a}label,legend{display:block;font-weight:600;margin-bottom:8px}input,select,button,.button{font:inherit;border:1px solid #ced6e6;border-radius:12px;padding:13px;width:100%;background:white;color:inherit}input,select{margin-bottom:15px}button,.button{display:block;font-weight:650;cursor:pointer;background:#2156de;color:white;border:0;text-align:center;text-decoration:none}
+button:disabled{opacity:.55;cursor:progress}button:hover,.button:hover{filter:brightness(.93)}.link,a{color:#194bcc}.link{width:auto;padding:10px;background:transparent}section .link{margin:10px auto 0}fieldset{padding:0;border:0;margin:20px 0;min-width:0}legend{padding:0}.plan{border:1px solid #dae1ed;padding:13px;border-radius:12px;gap:12px;cursor:pointer}
+.plan:has(:checked){background:#eff5ff;border-color:#245ce7}.plan span{flex:1}.plan small{display:block;color:#546682;font-weight:400}.plan b{white-space:nowrap}input[type=radio],input[type=checkbox]{accent-color:#245ce7;margin:0;width:18px;height:18px;flex-shrink:0}.consent{display:flex;gap:10px;margin:3px 0 20px;font-weight:400}.small,footer,.consent,#expiry{font-size:14px}.small{margin-bottom:0}#expiry{margin:0}#error{color:#a62339}footer{text-align:center}#demo{background:#ffefb5;color:#664920;padding:12px;border-radius:10px;margin-top:18px} [hidden]{display:none!important}@media(max-width:480px){main{padding:12px}h1{font-size:26px}}
+</style>
+<main>
+<header><strong><svg viewBox="0 0 36 28" aria-hidden="true"><path d="M3 25V5l15 16L33 5v20" fill="none" stroke="currentColor" stroke-width="5"/></svg> MOST VPN</strong><button class="link" id="logout" hidden>Выйти</button></header>
+<div id="demo">Тестовая оплата · Деньги не списываются</div>
+<section id="login">
+<h1>Моя подписка</h1>
+<p>Демонстрация на тестовом аккаунте. Нажмите «Войти».</p>
+<form id="signin">
+<label for="code">Одноразовый код</label>
+<input id="code" value="DEMO" readonly autocomplete="one-time-code" maxlength="24" required placeholder="Код из Telegram">
+<button>Войти</button>
+</form>
+<p class="small">Никому не сообщайте код. Приватный ключ VPN для входа не нужен.</p>
+</section>
+<section id="checkout" hidden>
+<h1>Подписка</h1>
+<form id="order">
+<label for="target">Что оплатить</label>
+<select id="target"></select><p id="expiry"></p>
+<fieldset><legend>Срок доступа</legend><div id="options"></div></fieldset>
+<label for="email">Тестовая почта</label>
+<input id="email" value="demo@example.org" readonly type="email" maxlength="254" autocomplete="email" required placeholder="mail@example.com">
+<label class="consent"><input type="checkbox" required> Подтверждаю тестовый заказ</label>
+<button id="buy">Продолжить</button>
+<p class="small">Демо без передачи данных. В рабочей версии способ оплаты выбирается на странице провайдера.</p>
+</form>
+</section>
+<section id="result" hidden aria-live="polite">
+<h1 id="heading"></h1><p id="summary"></p>
+<a class="button" id="open" target="_blank" rel="noopener noreferrer" hidden>Перейти к оплате ↗</a>
+<div id="simulate"><button id="paid">Имитировать успешную оплату</button><button class="link" id="cancel">Имитировать отказ</button></div><button id="verify" class="link">Проверить оплату</button>
+<button id="back" class="link">К подпискам</button>
+</section>
+<p id="error" role="alert"></p>
+<footer>Демонстрация · MOST VPN</footer>
+</main><script>"use strict";
+const $ = id => document.getElementById(id);
+let catalog = [], timer, busy = false;
+function screen(name) {
+  clearTimeout(timer);
+  for (const id of ["login","checkout","result"]) $(id).hidden = id !== name;
+  $("logout").hidden = name === "login";
+}
+function plans() {
+  const product = catalog.find(p => p.id === $("target").value);
+  $("expiry").textContent = product.expiry || "";
+  $("options").replaceChildren();
+  product.plans.forEach((v, i) => {
+    const row = document.createElement("label"), pick = document.createElement("input"),
+          label = document.createElement("span"), detail = document.createElement("small"),
+          cost = document.createElement("b");
+    row.className = "plan";
+    pick.type = "radio";
+    pick.name = "term";
+    pick.value = v.months;
+    pick.checked = i === 0;
+    label.textContent = v.label;
+    detail.textContent = v.days + " дн." + (v.saving > 0 ? " · Выгода " + v.saving + " ₽" : "");
+    cost.textContent = v.price + " ₽";
+    label.append(detail);
+    row.append(pick,label,cost);
+    $("options").append(row);
+    const total = () => $("buy").textContent = "Оплатить " + v.price + " ₽";
+    pick.onchange = total;
+    if (!i) total();
+  });
+}
+function display(data) {
+  $("demo").hidden = !data.demo;
+  if (data.products) {
+    catalog = data.products;
+    $("target").replaceChildren(...catalog.map(p => new Option(p.name,p.id)));
+    $("order").reset();
+    screen("checkout");
+    if (catalog.length) plans();
+    else $("error").textContent = "Нет доступных подписок. Обратитесь в поддержку.";
+    $("order").hidden = !catalog.length;
+  } else if (data.status) {
+    screen("result");
+    const waiting = ["pending","creating"].includes(data.status);
+    $("heading").textContent = {pending:"Ожидаем оплату", creating:"Готовим счёт", done:"Подписка активна", failed:"Платёж не завершён", review:"Нужна проверка"}[data.status];
+    $("summary").textContent = data.summary;
+    $("open").hidden = !data.url;
+    if (data.url) $("open").href = data.url;
+    else $("open").removeAttribute("href");
+    $("verify").hidden = true;
+    $("back").hidden = waiting || data.status === "review";
+    if (waiting) timer = setTimeout(() => request("status"),6000);
+  } else screen("login");
+}
+let signed = false, order;
+const accounts = [{id:"existing",name:"Продлить · vpn1",until:Date.now()+864000000}];
+const tariffs = [[1,30,150,"1 месяц"],[3,90,360,"3 месяца"],[12,365,1170,"1 год"]].map(([months,days,price,label])=>({months,days,price,label,saving:months*150-price}));
+function request(action,payload) {
+  $("error").textContent="";
+  if (action === "login") signed = true;
+  if (action === "logout") signed = false;
+  if (action === "create" && !order) order = payload;
+  if (!signed) display({demo:true});
+  else if (order) display({demo:true,status:"pending",summary:"Демо · " + order.price + " ₽ за " + order.days + " дн. Выберите результат платежа."});
+  else display({demo:true,products:[{id:"new",name:"Новый конфиг",plans:tariffs},...accounts.map(a=>({...a,plans:tariffs,expiry:"Действует до "+new Date(a.until).toLocaleDateString("ru")}))]});
+  $("simulate").hidden = !order;
+}
+$("paid").onclick = () => {
+  if (!order) return;
+  let a = accounts.find(a=>a.id===order.id);
+  if (!a) {const name = "vpn"+(accounts.length+1); a = {id:name,name:"Продлить · "+name,until:Date.now()};accounts.push(a);}
+  a.until += order.days*86400000;
+  order=null;
+  $("simulate").hidden=true;
+  display({demo:true,status:"done",summary:a.name.replace("Продлить · ","")+" · доступ до "+new Date(a.until).toLocaleDateString("ru")+". Изменено только в демо."});
+};
+$("cancel").onclick = () => {
+  order=null; $("simulate").hidden=true;
+  display({demo:true,status:"failed",summary:"В демо заказ отменён. Срок доступа прежний."});
+};
+$("target").onchange = plans;
+$("signin").onsubmit = e => {
+  e.preventDefault();
+  request("login",{code:$("code").value.trim()});
+
+};
+$("order").onsubmit = e => {
+  e.preventDefault();
+  const product = catalog.find(p => p.id === $("target").value);
+  const plan = product.plans.find(p => p.months === Number($("order").elements.term.value));
+  request("create",{id:product.id,months:plan.months,price:plan.price,days:plan.days,email:$("email").value.trim(),consent:true});
+};
+$("verify").onclick = () => request("status");
+$("back").onclick = () => request("catalog");
+$("logout").onclick = () => request("logout");
+window.addEventListener("pageshow", () => request("status"));
+</script>
+</html>
