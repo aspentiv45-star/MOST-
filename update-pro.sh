@@ -8,15 +8,15 @@ test -f bot.py && test -f split.py && test -x venv/bin/python || {
     exit 1
 }
 dir=$(mktemp -d /opt/most/pro-update.XXXXXXXX)
-base=https://raw.githubusercontent.com/aspentiv45-star/MOST-/4ad72e21f1f93d8c37113b8e3077d899e021df38/bot
+base=https://raw.githubusercontent.com/aspentiv45-star/MOST-/426737fdd34055404a9e40c55320235c458488a8/bot
 for file in bot.py test_pro.py; do
     curl -fsSL --retry 2 --max-time 45 "$base/$file" -o "$dir/$file"
 done
 (
     cd "$dir"
     sha256sum -c <<'HASHES'
-fc3cd970b0788a2cda4dcc246dcef693e7a10c627b776a4d82f99d44a7df5322  bot.py
-3cd9b8683c881b9778b97cb24ef0b58bc2e73cdf895e0ed26a5b4fef5faaa40e  test_pro.py
+3d29258dd1b311a7f5c30575a35aa2e6b631e50f46685ef621b448179c09605c  bot.py
+3b9b2cc82319cb9971cba8f44e021e01348ae8a2c456bd839708ebcabe1e40a7  test_pro.py
 HASHES
 )
 cp split.py "$dir/"
