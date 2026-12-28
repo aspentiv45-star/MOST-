@@ -77,7 +77,7 @@ DISCOUNT3, YEAR_DISCOUNT = 20, 35                    # скидки за 3 ме�
 PRICE3 = int(os.environ.get("PRICE3", str(round(3 * PRICE * (100 - DISCOUNT3) / 100))))       # 3 месяца (360 ₽)
 PRICE12 = int(os.environ.get("PRICE12", str(round(12 * PRICE * (100 - YEAR_DISCOUNT) / 100))))  # год (1170 ₽)
 YEAR_DAYS = 365
-PRO_PRICE, PRO_DAYS, PRO_BONUS = 249, 90, 7
+PRO_PRICE, PRO_DAYS, PRO_BONUS = 149, 90, 7
 TOPUP_MIN = int(os.environ.get("TOPUP_MIN", "150"))  # минимальное пополнение баланса, ₽
 # Ckassa (автоматическое пополнение). Ключи — только в /etc/most/bot.env, не в репозитории.
 CK_TOKEN = os.environ.get("CKASSA_SHOP_TOKEN", "")
@@ -1779,7 +1779,11 @@ def pro_screen(state, uid, confirm=False):
         lines.append(f"Подарков выдано: {u['pro_used']} из {MAX_PEERS}. Сроки конфигов — /configs.")
     elif bal < PRO_PRICE:
         amount = max(TOPUP_MIN, PRO_PRICE - bal)
-        lines += ["", f"Для Pro не хватает {PRO_PRICE - bal} ₽. После пополнения вернитесь в /pro для подтверждения."]
+        lines += ["", f"Для Pro не хватает {PRO_PRICE - bal} ₽."]
+        if amount > PRO_PRICE - bal:
+            lines.append(f"Минимальное пополнение — {amount} ₽. После покупки Pro на балансе останется "
+                         f"{bal + amount - PRO_PRICE} ₽.")
+        lines.append("После пополнения вернитесь в /pro для подтверждения.")
         rows.append([InlineKeyboardButton(f"➕ Пополнить на {amount} ₽", callback_data="pro:fund")])
     elif confirm:
         lines += ["", f"Списать {PRO_PRICE} ₽ с баланса? Сейчас конфигов: {len(user_peers(state, uid))}. "
@@ -1897,7 +1901,7 @@ async def balance_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
-TOPUP_AMOUNTS = (150, PRO_PRICE, 300, 500, 1000)
+TOPUP_AMOUNTS = sorted({150, PRO_PRICE, 300, 500, 1000})
 
 
 async def topup_screen(message, ctx, amount, query=None, then=None, manual=False):
