@@ -3241,7 +3241,7 @@ REVIEW_PRIVACY = ("Для рассылки выберите отзывы с ра
 REVIEW_CONFIRM = ("Сверьте порядок фото и авторов. Клиенты получат три скриншота одним альбомом. "
                   "Бот не добавит к ним ID и подписи. Каждому автору начислим 7 дней на один конфиг. "
                   "Публикация возможна один раз в день.\n\n" + REVIEW_PRIVACY)
-REVIEW_BUTTON = "✅ Разослать всем и выдать по 7 дней"
+REVIEW_BUTTON = "✅ Разослать и выдать по 7 дней"
 REVIEW_CAPTION = ("😂 День отзывов · AspentivVPN\n\n"
                   "Три отзыва, которые нас рассмешили. Спасибо авторам! "
                   "Каждому из них мы подарили 7 дней VPN 🎁")
@@ -3262,6 +3262,40 @@ def gift_device_days(state, uid, days):
 def review_client(state, uid):
     return (uid in state["users"] and not is_admin(uid) and state["users"][uid].get("approved") is not False
             and not blocked_until(state, uid) and is_approved(state, uid))
+
+
+def review_recipient(state, uid):
+    """Настройка влияет только на получение альбома. Авторство и подарки независимы."""
+    return review_client(state, uid) and not state["users"][uid].get("reviews_muted")
+
+
+async def set_review_feed(query, arg):
+    mode, _, uid = arg.partition(":")
+    if mode not in ("on", "off") or not re.fullmatch(r"[1-9][0-9]{0,18}", uid) or is_admin(uid):
+        await query.answer("Некорректная кнопка.", show_alert=True)
+        return
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            user = state["users"].get(uid)
+            if user is not None:
+                if mode == "off":
+                    user["reviews_muted"] = True
+                    # Включение рассылки в будущем не должно возвращать старые альбомы.
+                    for event in state.get("review_days", {}).values():
+                        if uid in event["pending"]:
+                            event["pending"].remove(uid)
+                            event["total"] -= 1
+                            if not event["pending"]:
+                                event.pop("files", None)
+                else:
+                    user.pop("reviews_muted", None)
+                save_state_in_db(db, state)
+    if user is None:
+        await query.answer("Клиент не найден.", show_alert=True)
+        return
+    await query.answer("Смешные отзывы отключены" if mode == "off" else "Смешные отзывы включены")
+    await query.edit_message_text(user_card(state, uid), reply_markup=user_buttons(uid))
 
 
 def check_review(state, items, item):
@@ -3288,7 +3322,7 @@ def review_controls(state, admin):
         uid = item["uid"]
         lines.append(f"{n}. {user_name(state, uid)[:100]} · ID {uid}")
     if len(items) == REVIEW_COUNT:
-        count = sum(review_client(state, uid) for uid in state["users"])
+        count = sum(review_recipient(state, uid) for uid in state["users"])
         lines.extend(["", f"Получателей на момент проверки: {count}.", REVIEW_CONFIRM])
         rows.append([InlineKeyboardButton(REVIEW_BUTTON, callback_data=f"reviews:go:{token}")])
     else:
@@ -3410,11 +3444,11 @@ async def commit_review_day(admin, token):
                     return f"Отзыв №{i+1}. {error} Проверьте /reviews."
             old = json.loads(json.dumps(state))
             rewards = {item["uid"]: gift_device_days(state, item["uid"], REVIEW_DAYS) for item in items}
-            audience = [uid for uid in state["users"] if review_client(state, uid)]
+            audience = [uid for uid in state["users"] if review_recipient(state, uid)]
             state.setdefault("review_days", {})[day] = {
                 "admin": admin, "token": token, "created": int(time.time()),
                 "winners": {uid: peer["name"] for uid, (peer, new) in rewards.items()},
-                "files": [item["file"] for item in items], "pending": audience, "total": len(audience), "sent": 0}
+                "files": [item["file"] for item in items] if audience else [], "pending": audience, "total": len(audience), "sent": 0}
             del state["review_drafts"][admin]
             apply_or_rollback(state, old)
             save_state_in_db(db, state)
@@ -3425,7 +3459,8 @@ async def notify_review_authors(rewards):
     failed = []
     for uid, (peer, new) in rewards.items():
         try:
-            await USER_BOT.send_message(int(uid), f"🎁 Ваш отзыв попал в «День отзывов»! "
+            intro = "" if load_state()["users"].get(uid, {}).get("reviews_muted") else "Ваш отзыв попал в «День отзывов»! "
+            await USER_BOT.send_message(int(uid), f"🎁 {intro}"
                                         f"Дарим {REVIEW_DAYS} дней VPN. {title(peer)} действует "
                                         f"до {fmt_date(peer['until'])}. Конфиги — /configs.", reply_markup=KEYBOARD)
             if new:
@@ -3447,7 +3482,10 @@ async def broadcast_reviews(day):
         file = await ADMIN_BOT.get_file(fid)
         files.append(bytes(await file.download_as_bytearray()))
     for uid in pending:
-        eligible = review_client(load_state(), uid)
+        current = load_state()
+        if uid not in current["review_days"][day]["pending"]:
+            continue
+        eligible = review_recipient(current, uid)
         if eligible:
             media = [InputMediaPhoto(photo, caption=REVIEW_CAPTION if n == 0 else None,
                                      filename=f"review-{n+1}.jpg" if isinstance(photo, bytes) else None)
@@ -3462,6 +3500,8 @@ async def broadcast_reviews(day):
         async with lock:
             state = load_state()
             event = state["review_days"][day]
+            if uid not in event["pending"]:
+                continue
             event["pending"].remove(uid)
             event["sent"] += int(eligible)
             if not event["pending"]:
@@ -3842,6 +3882,9 @@ def user_buttons(uid):
         InlineKeyboardButton("🏓 Пинг", callback_data=f"uact:png:{uid}"),
         InlineKeyboardButton("💰 Деньги", callback_data=f"money:{uid}"),
     ]]
+    muted = state["users"].get(str(uid), {}).get("reviews_muted")
+    rows.append([InlineKeyboardButton("🔔 Показывать смешные отзывы", callback_data=f"revfeed:on:{uid}") if muted
+                 else InlineKeyboardButton("🔕 Скрыть смешные отзывы", callback_data=f"revfeed:off:{uid}")])
     rows.append([InlineKeyboardButton("✅ Разблокировать", callback_data=f"unblk:{uid}") if blocked_until(state, uid)
                  else InlineKeyboardButton("🚫 Заблокировать", callback_data=f"blk:{uid}")])
     if state["users"].get(str(uid), {}).get("support_ban_until", 0) > time.time():
@@ -3872,6 +3915,8 @@ def user_card(state, uid, hs=None):
     hs = last_handshakes() if hs is None else hs
     lines = [f"{user_name(state, uid)} · ID {uid}", f"Подписка: {tier(state, uid)}"]
     u = state["users"].get(str(uid), {})
+    if not is_admin(uid):
+        lines.append("🔕 Смешные отзывы отключены" if u.get("reviews_muted") else "🔔 Смешные отзывы включены")
     if u.get("source", {}).get("text"):
         lines.append(f"Откуда узнал: {u['source']['text']}")
     extra = []
@@ -4223,6 +4268,8 @@ async def show_user_group(query, ctx, group, page=0):
         online = any(is_online(groups["hs"].get(k, 0)) for k in peers)
         mark = "🔌" if online else "🟢" if any(peer_active(p) for p in peers.values()) else "⚪️"
         label = f"{mark} {user_name(state, uid)[:40]}" + (f" · {len(peers)}" if len(peers) > 1 else "")
+        if state["users"].get(uid, {}).get("reviews_muted"):
+            label += " 🔕"
         rows.append([InlineKeyboardButton(label, callback_data=f"uc:{uid}")])
     nav = []
     if page > 0:
@@ -4411,6 +4458,10 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await on_reviews_button(query, ctx, arg)
         return
     leave_reviews(ctx)
+
+    if action == "revfeed":
+        await set_review_feed(query, arg)
+        return
 
     if action == "origin":
         await review_source(query, arg)
