@@ -477,7 +477,7 @@ def save_state(state):
 
 
 def get_user(state, user):
-    u = state["users"].setdefault(str(user.id), {"name": ""})
+    u = state["users"].setdefault(str(user.id), {"name": "", "source": {"status": "new"}})
     u["name"] = f"{user.full_name} (@{user.username})" if user.username else (user.full_name or str(user.id))
     return u
 
@@ -1609,6 +1609,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
            if trial_available(state, update.effective_user.id) and not pro_active(state, update.effective_user.id)
            else f"Чтобы подключиться, нажмите «{BTN_BUY}»."),
         reply_markup=KEYBOARD)
+    if u.get("source", {}).get("status") == "new":
+        await invite_source(update.effective_user.id, ctx)
 
 
 async def ask_payment(message, ctx, target, state, query=None):
@@ -2412,6 +2414,9 @@ def buy_menu(state, uid):
 
 
 async def on_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if (ctx.user_data.get("await") or "").startswith("source:"):
+        await source_image(update, ctx)
+        return
     msg = update.message
     if msg.photo:
         file = await msg.photo[-1].get_file()
@@ -2641,6 +2646,11 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action not in ("gwj", "gwr", "gws", "ckp", "ckc"):  # там ответ — всплывающим окном
         await query.answer()
 
+    if action == "src":
+        await source_button(query, ctx, arg)
+        return
+    if ctx is not None:
+        leave_source(ctx)
     if action == "pro":
         await pro_button(query, ctx, arg)
         return
@@ -3196,6 +3206,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------- админ-бот ----------
 
 ABTN_PAY = "⏳ Оплаты"
+ABTN_SOURCE = "🎁 Откуда узнали"
 ABTN_USERS = "👥 Клиенты"
 ABTN_GIVE = "💰 Выдать деньги"
 ABTN_STATS = "📊 Статистика"
@@ -3209,7 +3220,7 @@ ABTN_GIVEAWAY = "🎉 Розыгрыш"
 ABTN_WARN = "⚠️ Предупреждение"
 ADMIN_KEYBOARD = ReplyKeyboardMarkup([[ABTN_PAY, ABTN_TICKETS], [ABTN_USERS, ABTN_GIVE], [ABTN_STATS, ABTN_FORECAST],
                                       [ABTN_RESEND, ABTN_NEWS], [ABTN_POLL, ABTN_GIVEAWAY], [ABTN_SERVERS, ABTN_WARN],
-                                      [BTN_CLEAR]],
+                                      [ABTN_SOURCE, BTN_CLEAR]],
                                      resize_keyboard=True)
 
 
@@ -3218,6 +3229,279 @@ def admin_only(func):
         if update.effective_user and is_admin(update.effective_user.id):
             await func(update, ctx)
     return wrapper
+
+
+# ---------- откуда узнали о сервисе ----------
+
+SOURCE_DAYS = 14
+SOURCE_QUESTION = (
+    "Откуда вы узнали об AspentivVPN?\n"
+    "Например, из ответа нейросети, от друга или из Telegram-канала. Укажите название, если помните.\n\n"
+    f"🎁 За скриншот администратор может подарить {SOURCE_DAYS} дней на один конфиг. "
+    "Участие добровольное. Свой ответ и статус можно посмотреть в /source."
+)
+SOURCE_SKIP = InlineKeyboardMarkup([[InlineKeyboardButton("Пропустить", callback_data="src:skip")]])
+SOURCE_INVITE = InlineKeyboardMarkup([
+    [InlineKeyboardButton("✍️ Ответить", callback_data="src:write")],
+    [InlineKeyboardButton("Пропустить", callback_data="src:skip")],
+])
+SOURCE_IMAGE = (
+    "Спасибо, ответ записан! Для участия в акции пришлите один скриншот, где видно упоминание AspentivVPN. "
+    "Закройте имена, номера телефонов и личную переписку. Не присылайте чеки и ключи VPN.\n\n"
+    "Подойдёт фото или файл PNG/JPEG до 8 МБ. Перед отправкой администратору бот попросит подтверждение."
+)
+SOURCE_LATER = InlineKeyboardMarkup([
+    [InlineKeyboardButton("Оставить только ответ", callback_data="src:skip")],
+    [InlineKeyboardButton("Изменить ответ", callback_data="src:write")],
+])
+
+
+def source_record(state, uid):
+    return state["users"].get(str(uid), {}).get("source", {})
+
+
+def source_open(state, uid):
+    return (not is_admin(uid) and not blocked_until(state, uid) and is_approved(state, uid)
+            and source_record(state, uid).get("status") in ("new", "invited", "answered", "retry"))
+
+
+def leave_source(ctx):
+    if (ctx.user_data.get("await") or "").startswith("source:"):
+        ctx.user_data.pop("await")
+    ctx.user_data.pop("source_photo", None)
+
+
+async def invite_source(uid, ctx=None):
+    """После /start или одобрения доступа. Существующих клиентов в акцию не включаем."""
+    async with lock:
+        state = load_state()
+        entry = source_record(state, uid)
+        if entry.get("status") != "new" or not source_open(state, uid):
+            return
+        entry["status"] = "invited"
+        save_state(state)
+    hint = "Напишите ответ одним сообщением." if ctx is not None else "Чтобы написать ответ, нажмите «Ответить»."
+    await USER_BOT.send_message(int(uid), f"{SOURCE_QUESTION}\n\n{hint}", reply_markup=SOURCE_INVITE)
+    if ctx is not None:
+        ctx.user_data["await"] = "source:text"
+
+
+def source_prompt(state, uid, ctx, write=False):
+    leave_source(ctx)
+    entry = source_record(state, uid)
+    if not source_open(state, uid):
+        status = {"pending": "⏳ Скриншот на проверке. Бот сообщит о решении.",
+                  "approved": f"✅ Вы уже получили {SOURCE_DAYS} дней. Срок конфига — /configs.",
+                  "rejected": "Администратор отклонил заявку. По вопросам напишите в /support."}
+        return status.get(entry.get("status"), "Эта акция доступна только новым клиентам."), None
+    if entry.get("text") and not write:
+        ctx.user_data["await"] = "source:image"
+        return f"Ваш ответ: {entry['text']}\n\n{SOURCE_IMAGE}", SOURCE_LATER
+    ctx.user_data["await"] = "source:text"
+    return SOURCE_QUESTION + "\n\nНапишите ответ одним сообщением, до 200 символов.", SOURCE_SKIP
+
+
+async def source_cmd(update, ctx):
+    state = load_state()
+    if not await gate(update, ctx, state):
+        return
+    text, buttons = source_prompt(state, update.effective_user.id, ctx)
+    await update.message.reply_text(text, reply_markup=buttons)
+
+
+async def source_answer(update, ctx):
+    uid, msg = update.effective_user.id, update.message
+    text = " ".join(msg.text.split())
+    if text.lower() in ("отмена", "пропустить", "cancel"):
+        leave_source(ctx)
+        await msg.reply_text("Вернуться к вопросу можно через /source.")
+        return
+    if ctx.user_data.get("await") != "source:text":
+        await msg.reply_text("Пришлите один скриншот или откройте /source, чтобы изменить ответ.")
+        return
+    if not 2 <= len(text) <= 200:
+        await msg.reply_text("Напишите от 2 до 200 символов.", reply_markup=SOURCE_SKIP)
+        return
+    async with lock:
+        state = load_state()
+        if source_open(state, uid):
+            source_record(state, uid).update(text=text, status="answered", answered=int(time.time()))
+            save_state(state)
+    prompt, buttons = source_prompt(state, uid, ctx)
+    await msg.reply_text(prompt, reply_markup=buttons)
+
+
+async def source_image(update, ctx):
+    msg, uid = update.message, update.effective_user.id
+    state = load_state()
+    if not source_open(state, uid):
+        prompt, buttons = source_prompt(state, uid, ctx)
+        await msg.reply_text(prompt, reply_markup=buttons)
+        return
+    if ctx.user_data.get("await") == "source:text":
+        await msg.reply_text("Сначала напишите, откуда узнали о нас.", reply_markup=SOURCE_SKIP)
+        return
+    valid_file = msg.document and msg.document.mime_type in ("image/png", "image/jpeg")
+    if msg.media_group_id or not (msg.photo or valid_file):
+        await msg.reply_text("Отправьте один скриншот как фото или файл PNG/JPEG, без альбома.")
+        return
+    image = msg.photo[-1] if msg.photo else msg.document
+    if (image.file_size or 0) > 8 * 1024 * 1024:
+        await msg.reply_text("Размер скриншота должен быть до 8 МБ.")
+        return
+    token = secrets.token_hex(6)
+    ctx.user_data["source_photo"] = (token, image.file_id)
+    await msg.reply_text(
+        f"Отправить этот скриншот администратору с ответом «{source_record(state, uid)['text']}»? "
+        "Проверьте, что личные данные скрыты.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Отправить на проверку", callback_data=f"src:send:{token}")],
+            [InlineKeyboardButton("Отмена", callback_data="src:skip")]]))
+
+
+async def source_button(query, ctx, arg):
+    uid = query.from_user.id
+    if arg == "skip":
+        leave_source(ctx)
+        await query.edit_message_text("Вернуться к вопросу можно через /source.")
+        return
+    if arg == "write":
+        leave_ticket(ctx)
+        text, buttons = source_prompt(load_state(), uid, ctx, write=True)
+        await query.edit_message_text(text, reply_markup=buttons)
+        return
+    draft = ctx.user_data.get("source_photo")
+    if not draft or arg != f"send:{draft[0]}" or ctx.user_data.get("await") != "source:image":
+        await query.edit_message_text("Эта кнопка устарела. Проверьте статус в /source.")
+        return
+    token, file_id = draft
+    leave_source(ctx)
+    async with lock:
+        state = load_state()
+        entry = source_record(state, uid)
+        accepted = source_open(state, uid) and bool(entry.get("text"))
+        if accepted:
+            entry.update(status="pending", token=token, photo=file_id, submitted=int(time.time()))
+            save_state(state)
+    if not accepted:
+        await query.edit_message_text("Заявка недоступна. Проверьте статус в /source.")
+        return
+    # В базе только file_id клиентского бота до решения. При сбое заявка доступна через /sources.
+    for admin in ADMINS:
+        try:
+            await send_source_review(admin, uid, state)
+        except Exception:
+            log.exception("не удалось отправить скриншот источника админу %s", admin)
+    await query.edit_message_text("⏳ Заявка принята. После проверки бот сообщит о решении. Статус — /source.")
+
+
+async def send_source_review(admin, uid, state):
+    entry = source_record(state, uid)
+    caption = (f"🎁 Откуда узнали · {fmt_date(entry['submitted'])}\n"
+               f"{user_name(state, uid)[:150]} · ID {uid}\nОтвет клиента: {entry['text']}")
+    suffix = f"{uid}:{entry['token']}"
+    buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🎁 Выдать {SOURCE_DAYS} дней", callback_data=f"origin:yes:{suffix}")],
+        [InlineKeyboardButton("🔄 Другой скриншот", callback_data=f"origin:retry:{suffix}"),
+         InlineKeyboardButton("❌ Отклонить", callback_data=f"origin:no:{suffix}")]])
+    try:
+        file = await USER_BOT.get_file(entry["photo"])
+        data = await file.download_as_bytearray()
+        await ADMIN_BOT.send_photo(int(admin), photo=io.BytesIO(data), caption=caption, reply_markup=buttons)
+    except Exception:
+        log.warning("скриншот клиента %s не доставлен, доступна повторная проверка", uid)
+        await ADMIN_BOT.send_message(int(admin), caption + "\nСкриншот не загрузился. Повторите /sources.",
+                                     reply_markup=InlineKeyboardMarkup([buttons.inline_keyboard[1]]))
+
+
+@admin_only
+async def admin_sources(update, ctx):
+    state = load_state()
+    answers = [(uid, u["source"]) for uid, u in state["users"].items() if u.get("source", {}).get("text")]
+    pending = [uid for uid, entry in answers if entry["status"] == "pending"]
+    given = sum(entry["status"] == "approved" for _, entry in answers)
+    lines = [f"Откуда узнали · ответов {len(answers)}, на проверке {len(pending)}, выдано подарков {given}."]
+    if answers:
+        lines.append("\nПоследние ответы")
+        for uid, entry in sorted(answers, key=lambda row: row[1]["answered"], reverse=True)[:8]:
+            lines.append(f"ID {uid} · {entry['text']}")
+    await update.message.reply_text("\n".join(lines), link_preview_options=LinkPreviewOptions(is_disabled=True))
+    for uid in pending:
+        await send_source_review(update.effective_user.id, uid, state)
+
+
+async def decide_source(admin, verdict, uid, token):
+    """Статус и срок сохраняем вместе. Старые кнопки и второй администратор не дублируют подарок."""
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            entry = source_record(state, uid)
+            if (not is_admin(admin) or verdict not in ("yes", "no", "retry")
+                    or entry.get("status") != "pending" or entry.get("token") != token):
+                return None
+            peer, new = None, False
+            if verdict == "yes":
+                if blocked_until(state, uid) or not is_approved(state, uid) or is_admin(uid):
+                    return "blocked"
+                old = json.loads(json.dumps(state))
+                mine = user_peers(state, uid)
+                devices = [p for p in mine.values() if p.get("kind") not in ROUTER_KINDS]
+                if devices or len(mine) >= MAX_PEERS:
+                    peer = max(devices or mine.values(), key=lambda p: p["until"])
+                    peer.update(until=max(peer["until"], time.time()) + SOURCE_DAYS * DAY, warned=0)
+                else:
+                    _, peer = create_peer(state, uid, time.time() + SOURCE_DAYS * DAY)
+                    new = True
+                entry["reward"] = peer["name"]
+                apply_or_rollback(state, old)
+            entry.update(status={"yes": "approved", "no": "rejected", "retry": "retry"}[verdict],
+                         reviewed=int(time.time()), admin=str(admin))
+            entry.pop("photo", None)
+            entry.pop("token", None)
+            save_state_in_db(db, state)
+    return peer, new
+
+
+async def review_source(query, arg):
+    verdict, _, rest = arg.partition(":")
+    uid, _, token = rest.partition(":")
+    try:
+        result = await decide_source(query.from_user.id, verdict, uid, token)
+    except Exception:
+        log.exception("не удалось обработать заявку на подарок %s", uid)
+        await query.answer("Ошибка выдачи. Проверьте заявку в /sources.", show_alert=True)
+        return
+    if result is None:
+        await query.answer("Заявка уже рассмотрена или кнопка устарела.", show_alert=True)
+        return
+    if result == "blocked":
+        await query.answer("У клиента нет доступа. Подарок не выдан.", show_alert=True)
+        return
+    peer, new = result
+    if peer:
+        outcome = f"🎁 +{SOURCE_DAYS} дней · {title(peer)} до {fmt_date(peer['until'])}"
+        notice = f"Спасибо за скриншот! {outcome}. Открыть конфиг — /configs."
+    elif verdict == "retry":
+        outcome = "Запрошен другой скриншот"
+        notice = "Администратор попросил другой скриншот. Откройте /source и пришлите новое фото."
+    else:
+        outcome = "Заявка отклонена"
+        notice = f"Администратор отклонил заявку на {SOURCE_DAYS} дней за скриншот. По вопросам — /support."
+    try:
+        await query.answer()
+    except Exception:
+        log.warning("истёк ответ на кнопку проверки источника")
+    try:
+        await USER_BOT.send_message(int(uid), notice, reply_markup=KEYBOARD)
+        if new:
+            await send_peer(int(uid), peer)
+    except Exception:
+        outcome += "\nНе удалось доставить сообщение клиенту."
+        log.exception("не удалось уведомить клиента %s о решении", uid)
+    if query.message.photo:
+        await query.edit_message_caption(f"{query.message.caption}\n\n{outcome}")
+    else:
+        await query.edit_message_text(f"{query.message.text}\n\n{outcome}")
 
 
 def payment_buttons(pid):
@@ -3278,6 +3562,8 @@ def user_card(state, uid, hs=None):
     hs = last_handshakes() if hs is None else hs
     lines = [f"{user_name(state, uid)} · ID {uid}", f"Подписка: {tier(state, uid)}"]
     u = state["users"].get(str(uid), {})
+    if u.get("source", {}).get("text"):
+        lines.append(f"Откуда узнал: {u['source']['text']}")
     extra = []
     bu = blocked_until(state, uid)
     if bu:
@@ -3422,6 +3708,7 @@ async def admin_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Скриншоты оплат приходят сюда сами — с кнопками «Одобрить» / «Отклонить». "
         "После одобрения клиент сразу получает новый конфиг или продление.\n\n"
         f"{ABTN_PAY} — неразобранные оплаты и запросы доступа\n"
+        f"{ABTN_SOURCE} — ответы новых клиентов и проверка скриншотов (/sources)\n"
         f"{ABTN_USERS} — клиенты и их конфиги: продлить, отключить, удалить неоплаченные; кто ждёт решения\n"
         f"{ABTN_GIVE} — начислить (или списать) деньги на баланс клиента по ID\n"
         f"{ABTN_STATS} — кто подключён и трафик\n"
@@ -3806,6 +4093,10 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_reply_markup(None)  # старше 48 часов — хотя бы убрать кнопки
         return
 
+    if action == "origin":
+        await review_source(query, arg)
+        return
+
     if action == "prq":
         verdict, _, rid = arg.partition(":")
         async with lock:
@@ -3852,6 +4143,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                               f"🎁 Или сначала попробуйте бесплатно {TRIAL_DAYS} дня: «{BTN_BUY}» → «Попробовать бесплатно».",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Пополнить баланс",
                                                                              callback_data="top:")]]))
+                await invite_source(uid)
         except Exception:
             pass
         await query.edit_message_text(f"{query.message.text}\n\n{'✅ Пущен' if verdict == 'yes' else '❌ Отказано'}")
@@ -5523,6 +5815,9 @@ async def rename_peer(update, ctx, pub, label):
 async def user_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Свободный текст клиента: обращение, реквизиты для возврата или просто возврат в меню."""
     waiting = ctx.user_data.get("await") or ""
+    if waiting.startswith("source:"):
+        await source_answer(update, ctx)
+        return
     if waiting in ("ref", "ref_set"):
         text = update.message.text.strip()
         async with lock:
@@ -6021,7 +6316,7 @@ async def clear_and_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 CLOSE_BUTTON = InlineKeyboardButton("✖️ Закрыть", callback_data="close:")
 # Без «Закрыть»: заявки, оплаты и обращения (их нельзя терять) и подсказка к ключу (там своя кнопка).
-NO_CLOSE = ("acc", "ok", "no", "tk", "tku", "kdone", "close")
+NO_CLOSE = ("acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
 
 
 def with_close(markup):
@@ -6233,6 +6528,7 @@ async def screen_end(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def user_menu_begin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    leave_source(ctx)
     leave_ticket(ctx)
     await screen_begin(update, ctx)
 
@@ -6242,7 +6538,7 @@ def build_user_app():
     # Кнопки меню и команды: выход из переписки по обращению и чистый чат (прошлый экран удаляется).
     menu = filters.Text(variants(BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
                                  BTN_CABINET, BTN_PRO, BTN_HOME)) \
-        | filters.Command(["start", "help", "news", "buy", "cabinet", "configs", "balance", "pro", "giveaway", "support"])
+        | filters.Command(["start", "help", "news", "buy", "cabinet", "configs", "balance", "pro", "source", "giveaway", "support"])
     app.add_handler(MessageHandler(menu, user_menu_begin), group=-1)
     app.add_handler(MessageHandler(menu, screen_end), group=1)
     app.add_handler(CommandHandler("start", start))
@@ -6255,6 +6551,7 @@ def build_user_app():
     app.add_handler(MessageHandler(filters.Text(variants(BTN_GIVEAWAY)), giveaway_cmd))
     app.add_handler(CommandHandler("balance", balance_cmd))
     app.add_handler(CommandHandler("pro", pro_cmd))
+    app.add_handler(CommandHandler("source", source_cmd))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_PRO)), pro_cmd))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_CABINET)), cabinet_cmd))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_HOME)), home_cmd))
@@ -6278,7 +6575,7 @@ def build_user_app():
 
 def build_admin_app():
     app = Application.builder().bot(ScreenBot(token=ADMIN_TOKEN)).build()
-    menu = filters.Text(variants(ABTN_PAY, ABTN_USERS, ABTN_GIVE, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
+    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_USERS, ABTN_GIVE, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
                                  ABTN_POLL, ABTN_SERVERS, ABTN_FORECAST, ABTN_GIVEAWAY, ABTN_WARN, BTN_CLEAR)) | filters.Command(["start", "help"])
     admin_menu = filters.User(user_id=ADMINS, allow_empty=True) & menu
     app.add_handler(MessageHandler(admin_menu, screen_begin), group=-1)
@@ -6287,6 +6584,8 @@ def build_admin_app():
     app.add_handler(CommandHandler("users", admin_users))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("pending", admin_pending))
+    app.add_handler(CommandHandler("sources", admin_sources))
+    app.add_handler(MessageHandler(filters.Text(variants(ABTN_SOURCE)), admin_sources))
     app.add_handler(CommandHandler("backup", admin_backup))
     app.add_handler(CommandHandler("restore", admin_restore_ask))
     app.add_handler(MessageHandler(filters.Document.ALL, admin_document))
@@ -6326,6 +6625,7 @@ async def amain():
                 BotCommand("help", "Как подключить"), BotCommand("cabinet", "Личный кабинет"),
                 BotCommand("configs", "Мои конфиги"), BotCommand("balance", "Баланс и друзья"),
                 BotCommand("pro", "Подписка Free / Pro"), BotCommand("giveaway", "Розыгрыш"), BotCommand("news", "Что нового"),
+                BotCommand("source", "Откуда узнали о нас"),
                 BotCommand("support", "Нужна помощь")])
         except Exception:
             log.exception("не удалось задать команды бота")
