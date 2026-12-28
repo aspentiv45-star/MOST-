@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 import qrcode
 import split
 from telegram.error import NetworkError, TimedOut
-from telegram import (BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputSticker, KeyboardButton,
+from telegram import (BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputSticker, KeyboardButton,
                       LabeledPrice,
                       LinkPreviewOptions, MenuButtonCommands,
                       ReplyKeyboardMarkup, Update)
@@ -3207,6 +3207,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 ABTN_PAY = "⏳ Оплаты"
 ABTN_SOURCE = "🎁 Откуда узнали"
+ABTN_REVIEWS = "😂 День отзывов"
 ABTN_USERS = "👥 Клиенты"
 ABTN_GIVE = "💰 Выдать деньги"
 ABTN_STATS = "📊 Статистика"
@@ -3220,7 +3221,7 @@ ABTN_GIVEAWAY = "🎉 Розыгрыш"
 ABTN_WARN = "⚠️ Предупреждение"
 ADMIN_KEYBOARD = ReplyKeyboardMarkup([[ABTN_PAY, ABTN_TICKETS], [ABTN_USERS, ABTN_GIVE], [ABTN_STATS, ABTN_FORECAST],
                                       [ABTN_RESEND, ABTN_NEWS], [ABTN_POLL, ABTN_GIVEAWAY], [ABTN_SERVERS, ABTN_WARN],
-                                      [ABTN_SOURCE, BTN_CLEAR]],
+                                      [ABTN_SOURCE, ABTN_REVIEWS], [BTN_CLEAR]],
                                      resize_keyboard=True)
 
 
@@ -3229,6 +3230,322 @@ def admin_only(func):
         if update.effective_user and is_admin(update.effective_user.id):
             await func(update, ctx)
     return wrapper
+
+
+# ---------- день отзывов ----------
+
+REVIEW_DAYS = 7
+REVIEW_COUNT = 3
+REVIEW_PRIVACY = ("Для рассылки выберите отзывы с разрешения авторов. Заранее закройте на скриншотах "
+                  "имена, аватары, телефоны, ключи и другие личные данные.")
+REVIEW_CONFIRM = ("Сверьте порядок фото и авторов. Клиенты получат три скриншота одним альбомом. "
+                  "Бот не добавит к ним ID и подписи. Каждому автору начислим 7 дней на один конфиг. "
+                  "Публикация возможна один раз в день.\n\n" + REVIEW_PRIVACY)
+REVIEW_BUTTON = "✅ Разослать всем и выдать по 7 дней"
+REVIEW_CAPTION = ("😂 День отзывов · AspentivVPN\n\n"
+                  "Три отзыва, которые нас рассмешили. Спасибо авторам! "
+                  "Каждому из них мы подарили 7 дней VPN 🎁")
+
+
+def gift_device_days(state, uid, days):
+    """Продлеваем один конфиг устройства, при отсутствии создаём его в пределах лимита."""
+    mine = user_peers(state, uid)
+    devices = [p for p in mine.values() if p.get("kind") not in ROUTER_KINDS]
+    if devices or len(mine) >= MAX_PEERS:
+        peer = max(devices or mine.values(), key=lambda p: p["until"])
+        peer.update(until=max(peer["until"], time.time()) + days * DAY, warned=0)
+        return peer, False
+    _, peer = create_peer(state, uid, time.time() + days * DAY)
+    return peer, True
+
+
+def review_client(state, uid):
+    return (uid in state["users"] and not is_admin(uid) and state["users"][uid].get("approved") is not False
+            and not blocked_until(state, uid) and is_approved(state, uid))
+
+
+def check_review(state, items, item):
+    uid = item["uid"]
+    if not review_client(state, uid):
+        return "Проверьте ID. Нужен клиент с открытым доступом."
+    if any(other["uid"] == uid for other in items):
+        return "Этот автор уже в подборке. Выберите трёх разных клиентов."
+    if any(other["unique"] == item["unique"] for other in items):
+        return "Этот скриншот уже в подборке. Пришлите другой."
+    return None
+
+
+def review_items(state, admin):
+    return state.get("review_drafts", {}).get(str(admin), {}).get("items", [])
+
+
+def review_controls(state, admin):
+    draft = state["review_drafts"][str(admin)]
+    items, token = draft["items"], draft["token"]
+    rows = []
+    lines = [f"😂 День отзывов · {len(items)} из {REVIEW_COUNT}", ""]
+    for n, item in enumerate(items, 1):
+        uid = item["uid"]
+        lines.append(f"{n}. {user_name(state, uid)[:100]} · ID {uid}")
+    if len(items) == REVIEW_COUNT:
+        count = sum(review_client(state, uid) for uid in state["users"])
+        lines.extend(["", f"Получателей на момент проверки: {count}.", REVIEW_CONFIRM])
+        rows.append([InlineKeyboardButton(REVIEW_BUTTON, callback_data=f"reviews:go:{token}")])
+    else:
+        lines.extend(["Пришлите скриншоты по одному. В подписи к каждому фото укажите только Telegram ID "
+                      "автора из раздела «Клиенты». Можно отправить фото, затем ID отдельным сообщением.",
+                      f"Три разных автора получат по {REVIEW_DAYS} дней после вашего подтверждения.",
+                      REVIEW_PRIVACY])
+    if items:
+        rows.append([InlineKeyboardButton(f"Убрать №{i+1}", callback_data=f"reviews:drop{i}:{token}")
+                     for i in range(len(items))])
+    rows.append([InlineKeyboardButton("Отменить подборку", callback_data=f"reviews:cancel:{token}")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def show_reviews(message, admin, state, ctx):
+    ctx.user_data.pop("review_image", None)
+    event = state.get("review_days", {}).get(fmt_day(time.time()))
+    if event:
+        ctx.user_data.pop("await", None)
+        text, buttons = review_report(event)
+        await message.reply_text(text, reply_markup=buttons)
+        return
+    items = review_items(state, admin)
+    ctx.user_data["await"] = "reviews"
+    if len(items) == REVIEW_COUNT:
+        try:
+            await ADMIN_BOT.send_media_group(int(admin), [InputMediaPhoto(item["file"]) for item in items])
+        except Exception:
+            _, controls = review_controls(state, admin)
+            await message.reply_text("Не удалось показать альбом. Повторите /reviews или замените фото.",
+                                     reply_markup=InlineKeyboardMarkup(controls.inline_keyboard[1:]))
+            return
+    text, buttons = review_controls(state, admin)
+    await message.reply_text(text, reply_markup=buttons)
+
+
+@admin_only
+async def admin_reviews(update, ctx):
+    admin = str(update.effective_user.id)
+    async with lock:
+        state = load_state()
+        if fmt_day(time.time()) not in state.get("review_days", {}):
+            state.setdefault("review_drafts", {}).setdefault(admin, {"items": [], "token": secrets.token_hex(8)})
+            save_state(state)
+    await show_reviews(update.message, admin, state, ctx)
+
+
+@admin_only
+async def review_image(update, ctx):
+    msg = update.message
+    if ctx.user_data.get("await") != "reviews":
+        await msg.reply_text("Сначала откройте /reviews в админ-боте.")
+        return
+    ctx.user_data.pop("review_image", None)
+    if msg.media_group_id:
+        await msg.reply_text("Пришлите каждый отзыв отдельно с ID автора, без альбома.")
+        return
+    photo = msg.photo[-1] if msg.photo else msg.document
+    if (photo.file_size or 0) > 8 * 1024 * 1024:
+        await msg.reply_text("Отправьте скриншот размером до 8 МБ.")
+        return
+    if not msg.photo:
+        if photo.mime_type not in ("image/png", "image/jpeg"):
+            await msg.reply_text("Подходит фото или файл PNG/JPEG.")
+            return
+        try:
+            data = await (await photo.get_file()).download_as_bytearray()
+            converted = await ADMIN_BOT.send_photo(update.effective_user.id, io.BytesIO(data))
+            photo = converted.photo[-1]
+        except Exception:
+            await msg.reply_text("Не удалось прочитать файл. Пришлите скриншот как фото.")
+            return
+    ctx.user_data["review_image"] = {"file": photo.file_id, "unique": photo.file_unique_id}
+    await add_review(update, ctx, (msg.caption or "").strip())
+
+
+async def add_review(update, ctx, uid):
+    admin, msg = str(update.effective_user.id), update.message
+    ctx.user_data["await"] = "reviews"
+    image = ctx.user_data.get("review_image")
+    if not image:
+        await msg.reply_text("Сначала отправьте фото отзыва. Вернуться к подборке — /reviews.")
+        return
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", uid):
+        await msg.reply_text("Теперь отправьте Telegram ID автора этого скриншота одним числом.")
+        return
+    async with lock:
+        state = load_state()
+        draft = state.get("review_drafts", {}).get(admin)
+        if not draft or len(draft["items"]) >= REVIEW_COUNT:
+            error = "Подборка закрыта или заполнена. Откройте /reviews."
+        else:
+            item = dict(image, uid=uid)
+            error = check_review(state, draft["items"], item)
+            if not error:
+                draft["items"].append(item)
+                draft["token"] = secrets.token_hex(8)
+                save_state(state)
+    if error:
+        await msg.reply_text(error)
+        return
+    await show_reviews(msg, admin, state, ctx)
+
+
+async def commit_review_day(admin, token):
+    """Одновременно применяем три подарка и записываем очередь рассылки."""
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            draft = state.get("review_drafts", {}).get(admin)
+            day = fmt_day(time.time())
+            if (not is_admin(admin) or not draft or draft["token"] != token or len(draft["items"]) != REVIEW_COUNT
+                    or day in state.get("review_days", {})):
+                return "Подборка уже обработана или устарела. Проверьте /reviews."
+            items = draft["items"]
+            for i, item in enumerate(items):
+                error = check_review(state, items[:i], item)
+                if error:
+                    return f"Отзыв №{i+1}. {error} Проверьте /reviews."
+            old = json.loads(json.dumps(state))
+            rewards = {item["uid"]: gift_device_days(state, item["uid"], REVIEW_DAYS) for item in items}
+            audience = [uid for uid in state["users"] if review_client(state, uid)]
+            state.setdefault("review_days", {})[day] = {
+                "admin": admin, "token": token, "created": int(time.time()),
+                "winners": {uid: peer["name"] for uid, (peer, new) in rewards.items()},
+                "files": [item["file"] for item in items], "pending": audience, "total": len(audience), "sent": 0}
+            del state["review_drafts"][admin]
+            apply_or_rollback(state, old)
+            save_state_in_db(db, state)
+    return day, rewards
+
+
+async def notify_review_authors(rewards):
+    failed = []
+    for uid, (peer, new) in rewards.items():
+        try:
+            await USER_BOT.send_message(int(uid), f"🎁 Ваш отзыв попал в «День отзывов»! "
+                                        f"Дарим {REVIEW_DAYS} дней VPN. {title(peer)} действует "
+                                        f"до {fmt_date(peer['until'])}. Конфиги — /configs.", reply_markup=KEYBOARD)
+            if new:
+                await send_peer(int(uid), peer)
+        except Exception:
+            failed.append(uid)
+            log.exception("не удалось уведомить автора %s", uid)
+    return failed
+
+
+async def broadcast_reviews(day):
+    """Админский file_id нельзя отправить клиентским ботом. Загружаем файлы один раз на рассылку."""
+    event = load_state()["review_days"][day]
+    pending = event["pending"]
+    if not pending:
+        return event
+    files = []
+    for fid in event["files"]:
+        file = await ADMIN_BOT.get_file(fid)
+        files.append(bytes(await file.download_as_bytearray()))
+    for uid in pending:
+        eligible = review_client(load_state(), uid)
+        if eligible:
+            media = [InputMediaPhoto(photo, caption=REVIEW_CAPTION if n == 0 else None,
+                                     filename=f"review-{n+1}.jpg" if isinstance(photo, bytes) else None)
+                     for n, photo in enumerate(files)]
+            try:
+                sent = await USER_BOT.send_media_group(int(uid), media)
+            except Exception:
+                log.warning("не удалось доставить подборку клиенту %s", uid)
+                continue
+            if isinstance(files[0], bytes):
+                files = [msg.photo[-1].file_id for msg in sent]
+        async with lock:
+            state = load_state()
+            event = state["review_days"][day]
+            event["pending"].remove(uid)
+            event["sent"] += int(eligible)
+            if not event["pending"]:
+                event.pop("files", None)
+            save_state(state)
+        await asyncio.sleep(0.18)
+    return load_state()["review_days"][day]
+
+
+def review_report(event):
+    text = (f"🎁 По {REVIEW_DAYS} дней получили {len(event['winners'])} автора. "
+            f"Альбом отправлен {event['sent']} из {event['total']} клиентов.")
+    buttons = None
+    if event["pending"]:
+        text += f"\nОсталось доставить: {len(event['pending'])}. Повторная отправка не начислит дни заново."
+        buttons = InlineKeyboardMarkup([[InlineKeyboardButton("Повторить недоставленные",
+                                                              callback_data=f"reviews:retry:{event['token']}")]])
+    return text, buttons
+
+
+async def on_reviews_button(query, ctx, arg):
+    admin = str(query.from_user.id)
+    action, _, token = arg.partition(":")
+    if action in ("cancel", "drop0", "drop1", "drop2"):
+        async with lock:
+            state = load_state()
+            draft = state.get("review_drafts", {}).get(admin)
+            ok = bool(draft and token == draft["token"])
+            if ok and action == "cancel":
+                del state["review_drafts"][admin]
+            elif ok and int(action[-1]) < len(draft["items"]):
+                draft["items"].pop(int(action[-1]))
+                draft["token"] = secrets.token_hex(8)
+            else:
+                ok = False
+            if ok:
+                save_state(state)
+        if not ok:
+            await query.answer("Эта кнопка устарела. Откройте /reviews.", show_alert=True)
+            return
+        await query.answer()
+        ctx.user_data.pop("await", None)
+        ctx.user_data.pop("review_image", None)
+        await query.edit_message_text("Подборка отменена." if action == "cancel" else "Отзыв убран.")
+        if action != "cancel":
+            await show_reviews(query.message, admin, state, ctx)
+        return
+    await query.answer()
+    failed = []
+    if action == "go":
+        try:
+            result = await commit_review_day(admin, token)
+        except Exception:
+            log.exception("ошибка выдачи подарков за отзывы")
+            await query.message.reply_text("Рассылка не началась. Проверьте подборку через /reviews.")
+            return
+        if isinstance(result, str):
+            await query.message.reply_text(result)
+            return
+        day, rewards = result
+        ctx.user_data.pop("await", None)
+        ctx.user_data.pop("review_image", None)
+        failed = await notify_review_authors(rewards)
+    elif action == "retry":
+        events = load_state().get("review_days", {})
+        day = next((d for d, e in events.items() if e["token"] == token and e["pending"]), None)
+        if day is None:
+            await query.message.reply_text("Нет недоставленных отзывов по этой кнопке.")
+            return
+    else:
+        return
+    try:
+        await query.edit_message_text("Подарки выданы. Рассылаю альбом…")
+    except Exception:
+        log.warning("не удалось обновить экран рассылки")
+    try:
+        event = await broadcast_reviews(day)
+    except Exception:
+        log.exception("рассылка отзывов прервана")
+        event = load_state()["review_days"][day]
+    text, buttons = review_report(event)
+    if failed:
+        text += "\nЛичное уведомление не доставлено авторам с ID " + ", ".join(failed)
+    await query.message.reply_text(text, reply_markup=buttons or ADMIN_KEYBOARD)
 
 
 # ---------- откуда узнали о сервисе ----------
@@ -3444,14 +3761,7 @@ async def decide_source(admin, verdict, uid, token):
                 if blocked_until(state, uid) or not is_approved(state, uid) or is_admin(uid):
                     return "blocked"
                 old = json.loads(json.dumps(state))
-                mine = user_peers(state, uid)
-                devices = [p for p in mine.values() if p.get("kind") not in ROUTER_KINDS]
-                if devices or len(mine) >= MAX_PEERS:
-                    peer = max(devices or mine.values(), key=lambda p: p["until"])
-                    peer.update(until=max(peer["until"], time.time()) + SOURCE_DAYS * DAY, warned=0)
-                else:
-                    _, peer = create_peer(state, uid, time.time() + SOURCE_DAYS * DAY)
-                    new = True
+                peer, new = gift_device_days(state, uid, SOURCE_DAYS)
                 entry["reward"] = peer["name"]
                 apply_or_rollback(state, old)
             entry.update(status={"yes": "approved", "no": "rejected", "retry": "retry"}[verdict],
@@ -3708,6 +4018,7 @@ async def admin_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Скриншоты оплат приходят сюда сами — с кнопками «Одобрить» / «Отклонить». "
         "После одобрения клиент сразу получает новый конфиг или продление.\n\n"
         f"{ABTN_PAY} — неразобранные оплаты и запросы доступа\n"
+        f"{ABTN_REVIEWS} — выбрать три отзыва, разослать альбом и выдать по 7 дней (/reviews)\n"
         f"{ABTN_SOURCE} — ответы новых клиентов и проверка скриншотов (/sources)\n"
         f"{ABTN_USERS} — клиенты и их конфиги: продлить, отключить, удалить неоплаченные; кто ждёт решения\n"
         f"{ABTN_GIVE} — начислить (или списать) деньги на баланс клиента по ID\n"
@@ -3975,6 +4286,9 @@ async def give_money(uid, amount):
 @admin_only
 async def admin_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     waiting = ctx.user_data.pop("await", None)
+    if waiting == "reviews":
+        await add_review(update, ctx, update.message.text.strip())
+        return
     if waiting in ("gw_winners", "gw_days"):
         text = update.message.text.strip()
         hi = 100 if waiting == "gw_winners" else 365
@@ -4092,6 +4406,11 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             await query.edit_message_reply_markup(None)  # старше 48 часов — хотя бы убрать кнопки
         return
+
+    if action == "reviews":
+        await on_reviews_button(query, ctx, arg)
+        return
+    leave_reviews(ctx)
 
     if action == "origin":
         await review_source(query, arg)
@@ -6213,6 +6532,9 @@ async def admin_restore_ask(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def admin_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Файл бэкапа после /restore: проверяем и спрашиваем подтверждение."""
+    if ctx.user_data.get("await") == "reviews":
+        await review_image(update, ctx)
+        return
     if ctx.user_data.get("await") != "restore":
         await update.message.reply_text("Чтобы восстановить бэкап, сначала отправьте /restore.")
         return
@@ -6316,7 +6638,7 @@ async def clear_and_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 CLOSE_BUTTON = InlineKeyboardButton("✖️ Закрыть", callback_data="close:")
 # Без «Закрыть»: заявки, оплаты и обращения (их нельзя терять) и подсказка к ключу (там своя кнопка).
-NO_CLOSE = ("acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
+NO_CLOSE = ("reviews", "acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
 
 
 def with_close(markup):
@@ -6527,6 +6849,17 @@ async def screen_end(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.bot.screen_end(update.effective_chat.id)
 
 
+def leave_reviews(ctx):
+    if ctx.user_data.get("await") == "reviews":
+        ctx.user_data.pop("await")
+        ctx.user_data.pop("review_image", None)
+
+
+async def admin_menu_begin(update, ctx):
+    leave_reviews(ctx)
+    await screen_begin(update, ctx)
+
+
 async def user_menu_begin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     leave_source(ctx)
     leave_ticket(ctx)
@@ -6575,16 +6908,19 @@ def build_user_app():
 
 def build_admin_app():
     app = Application.builder().bot(ScreenBot(token=ADMIN_TOKEN)).build()
-    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_USERS, ABTN_GIVE, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
+    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_REVIEWS, ABTN_USERS, ABTN_GIVE, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
                                  ABTN_POLL, ABTN_SERVERS, ABTN_FORECAST, ABTN_GIVEAWAY, ABTN_WARN, BTN_CLEAR)) | filters.Command(["start", "help"])
     admin_menu = filters.User(user_id=ADMINS, allow_empty=True) & menu
-    app.add_handler(MessageHandler(admin_menu, screen_begin), group=-1)
+    app.add_handler(MessageHandler(admin_menu, admin_menu_begin), group=-1)
     app.add_handler(MessageHandler(admin_menu, screen_end), group=1)
     app.add_handler(CommandHandler(["start", "help"], admin_start))
     app.add_handler(CommandHandler("users", admin_users))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("pending", admin_pending))
     app.add_handler(CommandHandler("sources", admin_sources))
+    app.add_handler(CommandHandler("reviews", admin_reviews))
+    app.add_handler(MessageHandler(filters.Text(variants(ABTN_REVIEWS)), admin_reviews))
+    app.add_handler(MessageHandler(filters.PHOTO, review_image))
     app.add_handler(MessageHandler(filters.Text(variants(ABTN_SOURCE)), admin_sources))
     app.add_handler(CommandHandler("backup", admin_backup))
     app.add_handler(CommandHandler("restore", admin_restore_ask))
