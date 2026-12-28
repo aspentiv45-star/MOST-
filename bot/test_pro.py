@@ -44,6 +44,25 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         await bot.on_user_button(SimpleNamespace(callback_query=q), self.ctx)
         return q.edit_message_text.await_args
 
+    async def test_pro_price_and_balance(self):
+        self.assertEqual(bot.PRO_PRICE, 149)
+        u = self.state["users"]["42"]
+        u["balance"] = 0
+        text = bot.pro_screen(self.state, 42)[0]
+        self.assertIn("149 ₽ за 3 месяца", text)
+        self.assertIn("платы за Pro — 202 ₽", text)
+        self.assertIn("останется 1 ₽", text)
+        u["balance"] = 148
+        bot.save_state(self.state)
+        await self.click("pro:pay:0")
+        self.assertEqual(bot.load_state(), self.state)
+        u["balance"] = 150
+        bot.save_state(self.state)
+        await self.click("pro:pay:0")
+        state = bot.load_state()
+        self.assertEqual(bot.balance(state, 42), 1)
+        self.assertEqual(state["payments"]["1"]["price"], 149)
+
     async def test_confirmation_double_click_and_expiry(self):
         self.state["peers"].update(phone=peer(42, 100), router=peer(42, -1, "router-awg"), other=peer(7, 120))
         bot.save_state(self.state)
@@ -54,7 +73,7 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.balance(bot.load_state(), 42), 2000)
         await asyncio.gather(self.click(btn.callback_data), self.click(btn.callback_data))
         state = bot.load_state()
-        self.assertEqual(bot.balance(state, 42), 1751)
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE)
         self.assertEqual(len(state["payments"]), 1)
         self.assertEqual(state["users"]["42"]["pro_until"], NOW + 90 * DAY)
         self.assertEqual(state["peers"]["phone"]["until"], NOW + 107 * DAY)
@@ -83,12 +102,12 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         await self.click(screen.kwargs["reply_markup"].inline_keyboard[0][0].callback_data)
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 372 * DAY)
-        self.assertEqual(bot.balance(state, 42), 932)
-        self.assertIn("Чистая экономия: 102 ₽", bot.pro_screen(state, 42)[0])
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 819)
+        self.assertIn(f"Чистая экономия: {351 - bot.PRO_PRICE} ₽", bot.pro_screen(state, 42)[0])
         await self.click("bal:3-252:key")
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 462 * DAY)
-        self.assertEqual(bot.balance(state, 42), 680)
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 819 - 252)
         self.assertEqual(state["users"]["42"]["pro_used"], 1)
         self.assertEqual(state["payments"]["3"]["pro_saved"], 108)
 
@@ -141,10 +160,10 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         self.ctx.user_data["pay_then"] = ("new", 1, 150)
         await self.click("pro:pay:0")
         screen = await self.click("pro:fund")
-        self.assertEqual(screen.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "stp:249")
+        self.assertEqual(screen.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, f"stp:{max(bot.TOPUP_MIN, bot.PRO_PRICE)}")
         self.assertNotIn("pay_then", self.ctx.user_data)
         self.assertEqual(bot.load_state(), self.state)
-        u.update(balance=249, approved=False)
+        u.update(balance=bot.PRO_PRICE, approved=False)
         bot.save_state(self.state)
         await self.click("pro:pay:0")
         self.assertEqual(bot.load_state(), self.state)
@@ -168,7 +187,7 @@ class Pro(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 await bot.on_admin_button(SimpleNamespace(callback_query=query), self.ctx)
         state = bot.load_state()
-        self.assertEqual(bot.balance(state, 42), 2000 - 249 + 1200)
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE + 1200)
         self.assertFalse(state["peers"])
         self.assertEqual(state["payments"]["2"]["status"], "approved")
 
@@ -177,15 +196,15 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         await self.click("bal:1-350:new-router-awg")
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 37 * DAY)
-        self.assertEqual(bot.balance(state, 42), 1401)
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 350)
         await self.click("bal:1-350:key")
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 67 * DAY)
-        self.assertEqual(bot.balance(state, 42), 1051)
-        self.assertIn("Чистая экономия: 51 ₽", bot.pro_screen(state, 42)[0])
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 700)
+        self.assertIn(f"Чистая экономия: {300 - bot.PRO_PRICE} ₽", bot.pro_screen(state, 42)[0])
 
     async def test_quoted_price_survives_topup(self):
-        self.state["users"]["42"]["balance"] = 249
+        self.state["users"]["42"]["balance"] = bot.PRO_PRICE
         bot.save_state(self.state)
         await self.click("pro:pay:0")
         screen = await self.click("per:12:new")
