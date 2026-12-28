@@ -68,6 +68,80 @@ class Reviews(unittest.IsolatedAsyncioTestCase):
         await bot.on_admin_button(Obj(callback_query=q), self.ctx)
         return q
 
+    async def feed(self, mode, uid="14", admin=7):
+        q = AsyncMock()
+        q.data = f"revfeed:{mode}:{uid}"
+        q.from_user.id = admin
+        with patch.object(bot, "last_handshakes", return_value={}):
+            await bot.on_admin_button(Obj(callback_query=q), self.ctx)
+        return q
+
+    async def test_admin_card_and_persistent_preference(self):
+        def buttons(markup):
+            return [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertIn("revfeed:off:14", buttons(bot.user_buttons("14")))
+        before = bot.load_state()
+        await self.feed("off", admin=11)
+        await self.feed("off", uid="7")
+        await self.feed("off", uid="99")
+        await self.feed("toggle")
+        self.assertEqual(bot.load_state(), before)
+        q = await self.feed("off")
+        self.assertIn("отключены", q.edit_message_text.await_args.args[0])
+        self.assertIn("revfeed:on:14", buttons(q.edit_message_text.await_args.kwargs["reply_markup"]))
+        await self.feed("off")
+        self.ctx.user_data.clear()
+        state = bot.load_state()
+        self.assertFalse(bot.review_recipient(state, "14"))
+        self.assertTrue(bot.review_client(state, "14"))
+        self.assertIn("14", bot.gw_clients(state))
+        self.assertTrue(bot.review_recipient(state, "11"))
+        await self.feed("on", admin=8)
+        self.assertEqual(bot.load_state(), before)
+        self.client.send_message.assert_not_awaited()
+        self.sync.assert_not_called()
+
+    async def test_muted_author_still_receives_days_but_no_album(self):
+        await self.feed("off", "11")
+        await self.feed("off", "14")
+        token = await self.full()
+        self.assertIn("проверки: 2", self.msg.reply_text.await_args.args[0])
+        await self.click("go", token)
+        state = bot.load_state()
+        self.assertEqual(state["peers"]["11"]["until"], NOW + 37 * DAY)
+        self.assertEqual(state["review_days"][bot.fmt_day(NOW)]["total"], 2)
+        self.assertEqual([c.args[0] for c in self.client.send_media_group.await_args_list], [12, 13])
+        self.assertEqual(self.client.send_message.await_count, 3)
+        notices = {c.args[0]: c.args[1] for c in self.client.send_message.await_args_list}
+        self.assertNotIn("отзыв", notices[11])
+        self.assertIn("День отзывов", notices[12])
+
+    async def test_mute_after_preview_and_before_retry(self):
+        token = await self.full()
+        await self.feed("off", "14")
+        album = self.client.send_media_group.return_value
+        self.client.send_media_group.side_effect = [album, RuntimeError("offline"), album]
+        with self.assertLogs(bot.log, level="WARNING"):
+            await self.click("go", token)
+        await self.feed("off", "12")
+        await self.feed("on", "12")
+        event = bot.load_state()["review_days"][bot.fmt_day(NOW)]
+        self.assertEqual(event["pending"], [])
+        self.assertEqual(event["sent"], event["total"])
+        self.assertNotIn("files", event)
+        await self.click("retry", token)
+        self.assertEqual([c.args[0] for c in self.client.send_media_group.await_args_list], [11, 12, 13])
+
+    async def test_check_preference_on_existing_queue(self):
+        token = await self.full()
+        day, _ = await bot.commit_review_day("7", token)
+        state = bot.load_state()
+        state["users"]["14"]["reviews_muted"] = True
+        bot.save_state(state)
+        result = await bot.broadcast_reviews(day)
+        self.assertEqual(result["pending"], [])
+        self.assertEqual([c.args[0] for c in self.client.send_media_group.await_args_list], [11, 12, 13])
+
     async def test_preview_then_confirm(self):
         token = await self.full()
         self.admin.send_media_group.assert_awaited_once()
