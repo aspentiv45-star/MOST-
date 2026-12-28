@@ -50,7 +50,8 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         u["balance"] = 0
         text = bot.pro_screen(self.state, 42)[0]
         self.assertIn("149 ₽ за 3 месяца", text)
-        self.assertIn("платы за Pro — 202 ₽", text)
+        self.assertIn("−45%", text)
+        self.assertIn("платы за Pro — 377 ₽", text)
         self.assertIn("останется 1 ₽", text)
         u["balance"] = 148
         bot.save_state(self.state)
@@ -80,13 +81,13 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["peers"]["router"]["until"], NOW + 7 * DAY)
         self.assertEqual(state["peers"]["other"]["until"], NOW + 120 * DAY)
         self.assertEqual(bot.price_for(state, "other"), 150)
-        self.assertEqual(bot.price_for(state, "router"), 350)
-        self.assertEqual([p[2] for p in bot.plans(state, "phone")], [105, 252, 819])
-        self.assertEqual(bot.renew_buttons(state, "phone").inline_keyboard[2][0].callback_data, "bal:12-819:phone")
+        self.assertEqual(bot.price_for(state, "router"), 275)
+        self.assertEqual([p[2] for p in bot.plans(state, "phone")], [83, 198, 644])
+        self.assertEqual(bot.renew_buttons(state, "phone").inline_keyboard[2][0].callback_data, "bal:12-644:phone")
         self.clock.return_value += 90 * DAY
         self.assertEqual(bot.tier(state, 42), "Free")
         self.assertEqual(bot.price_for(state, "router"), 500)
-        await self.click("bal:12-819:phone")
+        await self.click("bal:12-644:phone")
         await self.click("pro:pay:0")
         self.assertEqual(bot.load_state(), state)
         await bot.check_expiry()
@@ -98,18 +99,27 @@ class Pro(unittest.IsolatedAsyncioTestCase):
     async def test_buy_year_and_renew(self):
         await self.click("pro:pay:0")
         screen = await self.click("per:12:new")
-        self.assertIn("351 ₽", screen.args[0])
+        self.assertIn("Pro −45%", screen.args[0])
+        self.assertIn("526 ₽", screen.args[0])
         await self.click(screen.kwargs["reply_markup"].inline_keyboard[0][0].callback_data)
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 372 * DAY)
-        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 819)
-        self.assertIn(f"Чистая экономия: {351 - bot.PRO_PRICE} ₽", bot.pro_screen(state, 42)[0])
-        await self.click("bal:3-252:key")
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 644)
+        self.assertIn(f"Чистая экономия: {526 - bot.PRO_PRICE} ₽", bot.pro_screen(state, 42)[0])
+        await self.click("bal:3-198:key")
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 462 * DAY)
-        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 819 - 252)
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 644 - 198)
         self.assertEqual(state["users"]["42"]["pro_used"], 1)
-        self.assertEqual(state["payments"]["3"]["pro_saved"], 108)
+        self.assertEqual(state["payments"]["3"]["pro_saved"], 162)
+
+    async def test_old_pro_quote_uses_lower_current_price(self):
+        await self.click("pro:pay:0")
+        await self.click("bal:1-105:new")
+        state = bot.load_state()
+        self.assertEqual(state["payments"]["2"]["price"], 83)
+        self.assertEqual(state["payments"]["2"]["pro_saved"], 67)
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 83)
 
     async def test_free_legacy_buttons_and_foreign_key(self):
         self.state["peers"].update(phone=peer(42, 31), other=peer(7, 32))
@@ -129,7 +139,7 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         await self.click("pro:pay:0")
         state = bot.load_state()
         menu = bot.buy_menu(state, 42)
-        self.assertIn("105 ₽", menu["what"][0])
+        self.assertIn("83 ₽", menu["what"][0])
         button = menu["router-awg"][1].inline_keyboard[0][0].callback_data
         await self.click(button)
         await self.click(button)
@@ -176,7 +186,7 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         await self.click("pro:pay:0")
         state = bot.load_state()
         state["payments"]["2"] = dict(user="42", status="pending", target=bot.TOPUP, price=1200,
-                                      then=[bot.NEW, 12, 819])
+                                      then=[bot.NEW, 12, 644])
         state["next_payment"] = 3
         bot.save_state(state)
         self.clock.return_value += 91 * DAY
@@ -193,15 +203,15 @@ class Pro(unittest.IsolatedAsyncioTestCase):
 
     async def test_buy_router_with_discount(self):
         await self.click("pro:pay:0")
-        await self.click("bal:1-350:new-router-awg")
+        await self.click("bal:1-275:new-router-awg")
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 37 * DAY)
-        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 350)
-        await self.click("bal:1-350:key")
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 275)
+        await self.click("bal:1-275:key")
         state = bot.load_state()
         self.assertEqual(state["peers"]["key"]["until"], NOW + 67 * DAY)
-        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 700)
-        self.assertIn(f"Чистая экономия: {300 - bot.PRO_PRICE} ₽", bot.pro_screen(state, 42)[0])
+        self.assertEqual(bot.balance(state, 42), 2000 - bot.PRO_PRICE - 550)
+        self.assertIn(f"Чистая экономия: {450 - bot.PRO_PRICE} ₽", bot.pro_screen(state, 42)[0])
 
     async def test_quoted_price_survives_topup(self):
         self.state["users"]["42"]["balance"] = bot.PRO_PRICE
@@ -211,7 +221,7 @@ class Pro(unittest.IsolatedAsyncioTestCase):
         top = screen.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
         await self.click(top)
         then = self.ctx.user_data["pay_then"]
-        self.assertEqual(then, ("new", 12, 819))
+        self.assertEqual(then, ("new", 12, 644))
         await bot.stars_invoice(self.telegram, 42, 1200, then)
         payload = self.telegram.send_invoice.await_args.kwargs["payload"]
         self.assertEqual(bot.parse_stars_payload(payload)[1], then)
