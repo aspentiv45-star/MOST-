@@ -77,6 +77,7 @@ DISCOUNT3, YEAR_DISCOUNT = 20, 35                    # скидки за 3 ме�
 PRICE3 = int(os.environ.get("PRICE3", str(round(3 * PRICE * (100 - DISCOUNT3) / 100))))       # 3 месяца (360 ₽)
 PRICE12 = int(os.environ.get("PRICE12", str(round(12 * PRICE * (100 - YEAR_DISCOUNT) / 100))))  # год (1170 ₽)
 YEAR_DAYS = 365
+PRO_PRICE, PRO_DAYS, PRO_BONUS = 249, 90, 7
 TOPUP_MIN = int(os.environ.get("TOPUP_MIN", "150"))  # минимальное пополнение баланса, ₽
 # Ckassa (автоматическое пополнение). Ключи — только в /etc/most/bot.env, не в репозитории.
 CK_TOKEN = os.environ.get("CKASSA_SHOP_TOKEN", "")
@@ -220,11 +221,12 @@ BTN_SUPPORT = "🆘 Нужна помощь"
 BTN_CLEAR = "🧹 Почистить чат"
 BTN_BALANCE = "💰 Баланс и друзья"
 BTN_GIVEAWAY = "🎉 Розыгрыш"
+BTN_PRO = "💎 Подписка Free / Pro"
 BTN_CABINET = "👤 Личный кабинет"
 BTN_HOME = "⬅️ Главное меню"
 # Главное меню — только самое нужное; остальное — в «Личном кабинете».
 KEYBOARD = ReplyKeyboardMarkup([[BTN_BUY], [BTN_HELP, BTN_CABINET]], resize_keyboard=True)
-CABINET_KEYBOARD = ReplyKeyboardMarkup([[BTN_LIST, BTN_BALANCE], [BTN_GIVEAWAY, BTN_NEWS], [BTN_SUPPORT, BTN_CLEAR],
+CABINET_KEYBOARD = ReplyKeyboardMarkup([[BTN_LIST, BTN_BALANCE], [BTN_PRO], [BTN_GIVEAWAY, BTN_NEWS], [BTN_SUPPORT, BTN_CLEAR],
                                         [BTN_HOME]], resize_keyboard=True)
 
 async def clear_chat(bot, chat_id, last_id):
@@ -271,8 +273,8 @@ SMART_LIST = (
 GUIDES = {
     "what": (
         "🛒 Что купить?\n\n"
-        f"📱 Для себя — {PRICE} ₽: одно устройство (телефон или компьютер).\n"
-        f"📡 Роутер — {ROUTER_PRICE} ₽: весь дом, до 5 устройств. Только Keenetic (KeeneticOS 4.2+) и OpenWrt.\n\n"
+        "📱 Для себя — {month} ₽: одно устройство (телефон или компьютер).\n"
+        "📡 Роутер — {router} ₽: весь дом, до 5 устройств. Только Keenetic (KeeneticOS 4.2+) и OpenWrt.\n\n"
         "Другие роутеры (TP-Link, Asus и др.) не подойдут. Не уверены — берите «Для себя»."
     ),
     "ios": (
@@ -628,19 +630,53 @@ def is_router(state, target):
     return state["peers"].get(target, {}).get("kind") in ROUTER_KINDS
 
 
-def price_for(state, target):
-    return ROUTER_PRICE if is_router(state, target) else PRICE
+def pro_active(state, uid):
+    return state["users"].get(str(uid), {}).get("pro_until", 0) > time.time()
 
 
-def plans(state, target):
-    """Варианты оплаты: (месяцев, дней, цена). Для устройства — ещё 3 месяца со скидкой."""
+def tier(state, uid):
+    if pro_active(state, uid):
+        return f"💎 Pro до {fmt_date(state['users'][str(uid)]['pro_until'])}"
+    return "Free"
+
+
+def pro_price(price):
+    return (price * 70 + 50) // 100  # целые рубли, 0,5 округляем вверх
+
+
+def base_plans(state, target):
     if is_router(state, target):
         return [(1, DAYS, ROUTER_PRICE)]
     return [(1, DAYS, PRICE), (3, 3 * DAYS, PRICE3), (12, YEAR_DAYS, PRICE12)]
 
 
-def plan(state, target, months):
-    return next((p for p in plans(state, target) if p[0] == months), plans(state, target)[0])
+def plans(state, target, uid=None):
+    if uid is None:
+        uid = state["peers"].get(target, {}).get("user")
+    options = base_plans(state, target)
+    if pro_active(state, uid):
+        return [(m, days, pro_price(price)) for m, days, price in options]
+    return options
+
+
+def plan(state, target, months, uid=None):
+    options = plans(state, target, uid)
+    return next((p for p in options if p[0] == months), options[0])
+
+
+def price_for(state, target, uid=None):
+    return plans(state, target, uid)[0][2]
+
+
+def saving(state, target, months, price):
+    return next(p for m, _, p in base_plans(state, target) if m == months) - price
+
+
+def price_summary(state, uid):
+    month, quarter, year = (p for _, _, p in plans(state, NEW, uid))
+    return (f"Подписка: {tier(state, uid)} · /pro\n"
+            f"Устройство: {month} ₽ за {DAYS} дней, 3 месяца — {quarter} ₽, год — {year} ₽. "
+            f"Роутер — {price_for(state, NEW_ROUTER_AWG, uid)} ₽ за {DAYS} дней.")
 
 
 def balance(state, uid):
@@ -1470,6 +1506,8 @@ def pay_text():
 
 
 def target_label(state, target):
+    if target == "pro":
+        return "подписка Pro"
     if target == TOPUP:
         return "пополнение баланса"
     if target == NEW:
@@ -1564,12 +1602,10 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     mine = user_peers(state, update.effective_user.id)
     active = sum(1 for p in mine.values() if peer_active(p))
     await update.message.reply_text(
-        f"Привет! Это aspentivVPN.\n{PRICE} ₽ за {DAYS} дней на устройство, 3 месяца — {PRICE3} ₽ (−{DISCOUNT3}%), "
-        f"год — {PRICE12} ₽ (−{YEAR_DISCOUNT}%). "
-        f"Роутер — {ROUTER_PRICE} ₽.\n\n"
+        f"Привет! Это AspentivVPN.\n{price_summary(state, update.effective_user.id)}\n\n"
         + (f"Ваших конфигов: {len(mine)}, активных: {active}. Подробнее — «{BTN_CABINET}»." if mine
            else f"🎁 Попробуйте бесплатно {TRIAL_DAYS} дня: «{BTN_BUY}» → «Попробовать бесплатно»."
-           if trial_available(state, update.effective_user.id)
+           if trial_available(state, update.effective_user.id) and not pro_active(state, update.effective_user.id)
            else f"Чтобы подключиться, нажмите «{BTN_BUY}»."),
         reply_markup=KEYBOARD)
 
@@ -1578,19 +1614,27 @@ async def ask_payment(message, ctx, target, state, query=None):
     """Выбор срока оплаты; с query — в том же сообщении (продление с экрана конфига, с кнопкой «Назад»).
     Если вариант один (роутер) — сразу реквизиты."""
     leave_ticket(ctx)
-    options = plans(state, target)
+    uid = query.from_user.id if query else message.chat_id
+    options = plans(state, target, uid)
     if len(options) == 1:
         await pay_screen(message, ctx, target, 1, state, query)
         return
     rows = []
     for m, days, price in options:
-        save = m * PRICE - price
+        save = saving(state, target, m, price)
+        if not save and not pro_active(state, uid):
+            save = m * PRICE - price
         rows.append([InlineKeyboardButton(f"💳 {months_text(m)} — {price} ₽" + (f" (выгода {save} ₽)" if save > 0 else ""),
                                           callback_data=f"per:{m}:{target}")])
     if target not in KIND_BY_TARGET:
         rows.append([back_button(target)])
-    text = f"Оплата: {target_label(state, target)}.\nНа какой срок?"
-    bal = balance(state, message.chat_id)
+    text = f"Оплата: {target_label(state, target)}.\nПодписка: {tier(state, uid)}. На какой срок?"
+    if pro_active(state, uid):
+        text += "\nВыгода указана относительно Free за тот же срок."
+    else:
+        text += "\nВыгода указана относительно помесячной оплаты."
+        rows.append([InlineKeyboardButton("💎 Сравнить цены Free и Pro", callback_data="pro:view")])
+    bal = balance(state, uid)
     if bal:
         text += f"\n\n💰 На балансе {bal} ₽ — можно оплатить с него."
     if query:
@@ -1602,18 +1646,26 @@ async def ask_payment(message, ctx, target, state, query=None):
 async def pay_screen(message, ctx, target, months, state, query=None):
     """Оплата выбранного срока — только с баланса: хватает — кнопка «Оплатить», нет — «Пополнить»
     (после пополнения конфиг оплатится сам)."""
-    months, days, price = plan(state, target, months)
+    uid = query.from_user.id if query else message.chat_id
+    months, days, price = plan(state, target, months, uid)
     warning = f"{router_requirements(target)}\n\n" if target in (NEW_ROUTER, NEW_ROUTER_AWG) else ""
-    bal = balance(state, message.chat_id)
+    bal = balance(state, uid)
     text = f"Оплата: {target_label(state, target)} — {price} ₽ за {days} дней.\n\n{warning}💰 На балансе: {bal} ₽."
+    saved = saving(state, target, months, price)
+    if saved:
+        text += f"\n💎 Pro −30% · на Free {price + saved} ₽. Экономия {saved} ₽."
+    if target in KIND_BY_TARGET and bonus_available(state, uid):
+        text += f"\n🎁 Дополнительно {PRO_BONUS} дней в подарок."
     rows = []
     if bal >= price:
-        rows.append([InlineKeyboardButton(f"✅ Оплатить {price} ₽ с баланса", callback_data=f"bal:{months}:{target}")])
+        rows.append([InlineKeyboardButton(f"✅ Оплатить {price} ₽ с баланса", callback_data=f"bal:{months}-{price}:{target}")])
     else:
         text += (f"\nНа балансе недостаточно средств. Чтобы пополнить, нажмите «Пополнить» — "
                  "после пополнения конфиг оплатится сам.")
-        rows.append([InlineKeyboardButton("➕ Пополнить", callback_data=f"topb:{months}:{target}")])
-    if len(plans(state, target)) > 1:
+        if saved:
+            text += " Если Pro закончится до зачисления, деньги останутся на балансе."
+        rows.append([InlineKeyboardButton("➕ Пополнить", callback_data=f"topb:{months}-{price}:{target}")])
+    if len(plans(state, target, uid)) > 1:
         rows.append([InlineKeyboardButton("⬅️ Другой срок", callback_data=f"pln:{target}")])
     elif target not in KIND_BY_TARGET:
         rows.append([back_button(target)])
@@ -1623,41 +1675,198 @@ async def pay_screen(message, ctx, target, months, state, query=None):
         await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
 
 
-async def buy_with_balance(uid, target, months):
-    """Списывает цену с баланса и выдаёт или продлевает конфиг. Возвращает (получилось, текст)."""
+def debit(state, uid, target, price, days, saved=0, bonus=0):
+    state["users"][str(uid)]["balance"] -= price
+    pid = str(state["next_payment"])
+    state["next_payment"] += 1
+    state["payments"][pid] = {"user": str(uid), "target": target, "status": "approved", "via": "balance",
+                              "price": price, "days": days, "created": int(time.time()),
+                              "pro_saved": saved, "bonus_days": bonus}
+    return pid
+
+
+async def buy_with_balance(uid, target, months, quoted=None):
+    """Цена проверяется при списании, в том числе после отложенного пополнения."""
     async with lock:
-        state = load_state()
-        u = state["users"].setdefault(str(uid), {"name": str(uid)})
-        months, days, price = plan(state, target, months)
-        if target not in KIND_BY_TARGET and target not in state["peers"]:
-            return False, "Конфиг не найден."
-        if u.get("balance", 0) < price:
-            return False, f"На балансе {u.get('balance', 0)} ₽ — не хватает на {price} ₽."
-        u["balance"] -= price
-        pid = str(state["next_payment"])
-        state["next_payment"] += 1
-        state["payments"][pid] = {"user": str(uid), "target": target, "status": "approved", "via": "balance",
-                                  "price": price, "days": days, "created": int(time.time())}
-        save_state(state)
-    result = await grant(int(uid), target, days)
+        with state_db() as db:
+            state = load_state_from_db(db)
+            if blocked_until(state, uid) or not is_approved(state, uid):
+                return False, "Покупка недоступна. Средства остались на балансе."
+            u = state["users"].setdefault(str(uid), {"name": str(uid)})
+            new = target in KIND_BY_TARGET
+            if not new and target not in user_peers(state, uid):
+                return False, "Конфиг не найден."
+            if new and len(user_peers(state, uid)) >= MAX_PEERS and not is_admin(uid):
+                return False, "Достигнут лимит конфигов. Средства остались на балансе."
+            term, days, price = plan(state, target, int(months), uid)
+            if term != int(months) or (quoted is not None and price > quoted):
+                return False, "Цена изменилась. Средства остались на балансе. Выберите срок заново."
+            if u.get("balance", 0) < price:
+                return False, f"На балансе {u.get('balance', 0)} ₽ — не хватает на {price} ₽."
+            saved = saving(state, target, term, price)
+            bonus = PRO_BONUS if new and bonus_available(state, uid) else 0
+            old_state = json.loads(json.dumps(state))
+            if bonus:
+                u["pro_used"] += 1
+            pid = debit(state, uid, target, price, days, saved, bonus)
+            peer = grant_in_state(state, uid, target, days + bonus, True)
+            apply_or_rollback(state, old_state)
+            save_state_in_db(db, state)
+    result = await deliver_grant(int(uid), target, peer, True)
     for admin in ADMINS:
         try:
             await ADMIN_BOT.send_message(admin, f"💰 Оплата с баланса №{pid} — {price} ₽\n{u['name']}\nID {uid}\n"
                                                 f"За: {target_label(state, target)} на {days} дней\n{result}")
         except Exception:
             pass
-    return True, f"💰 Оплачено с баланса: {price} ₽. Осталось {u['balance']} ₽."
+    text = f"💰 Оплачено с баланса: {price} ₽. Осталось {u['balance']} ₽."
+    if saved:
+        text += f"\n💎 Сэкономили {saved} ₽ по сравнению с Free."
+    if bonus:
+        text += f"\n🎁 Добавлено {bonus} бесплатных дней."
+    return True, text
 
 
-async def pay_from_balance(query, ctx, target, months):
+async def pay_from_balance(query, ctx, target, months, quoted=None):
     """Кнопка «Оплатить с баланса» — сразу, без проверки администратором."""
-    ok, text = await buy_with_balance(query.from_user.id, target, months)
+    ok, text = await buy_with_balance(query.from_user.id, target, months, quoted)
     if not ok and "не хватает" in text:
         text += f" Пополнить: «{BTN_BALANCE}»."
     await query.edit_message_text(text)
 
 
 # ---------- баланс и приглашения ----------
+
+def bonus_available(state, uid):
+    u = state["users"].get(str(uid), {})
+    return (pro_active(state, uid) and u.get("pro_used", 0) < MAX_PEERS
+            and len(user_peers(state, uid)) < MAX_PEERS)
+
+
+def bonus_token(state, uid):
+    u = state["users"][str(uid)]
+    return f"{u['pro_until']}-{u['pro_used']}"
+
+
+def pro_screen(state, uid, confirm=False):
+    u = state["users"].get(str(uid), {})
+    active = pro_active(state, uid)
+    bal = balance(state, uid)
+    lines = [f"Подписка: {tier(state, uid)}", f"Баланс: {bal} ₽", "",
+             "Free · 0 ₽ — обычные цены на конфиги.",
+             f"💎 Pro · {PRO_PRICE} ₽ за 3 месяца ({PRO_DAYS} дней)",
+             "−30% на покупку и продление всех конфигов.",
+             f"🎁 По {PRO_BONUS} дней каждому конфигу, включая роутеры. Действующие продлим, "
+             "истёкшие включим с момента оплаты. Для нового можно взять подарок сразу или вместе с покупкой.",
+             f"До {MAX_PEERS} подарков за период. Удаление конфига лимит не восстанавливает.",
+             "Без автосписаний. После Pro снова действует Free.", "", "Free → Pro · экономия за тот же срок"]
+    for label, base in (("1 месяц", PRICE), ("3 месяца", PRICE3), ("1 год", PRICE12), ("Роутер на месяц", ROUTER_PRICE)):
+        price = pro_price(base)
+        lines.append(f"{label}: {base} → {price} ₽ · {base - price} ₽")
+    net = PRICE12 - pro_price(PRICE12) - PRO_PRICE
+    if net > 0:
+        lines += ["", f"Год VPN и один период Pro вместе — {pro_price(PRICE12) + PRO_PRICE} ₽. "
+                  f"Экономия с учётом платы за Pro — {net} ₽."]
+    payments = [p for p in state["payments"].values() if p["user"] == str(uid) and p["status"] == "approved"]
+    saved = sum(p.get("pro_saved", 0) for p in payments)
+    fees = sum(p["price"] for p in payments if p.get("target") == "pro")
+    if fees or saved:
+        lines += ["", f"За всё время скидки составили {saved} ₽, за Pro уплачено {fees} ₽.",
+                  f"Чистая экономия: {saved - fees} ₽." if saved >= fees else
+                  f"До окупаемости осталось получить скидок на {fees - saved} ₽."]
+    rows = []
+    if active:
+        lines.append(f"Подарков выдано: {u['pro_used']} из {MAX_PEERS}. Сроки конфигов — /configs.")
+    elif bal < PRO_PRICE:
+        amount = max(TOPUP_MIN, PRO_PRICE - bal)
+        lines += ["", f"Для Pro не хватает {PRO_PRICE - bal} ₽. После пополнения вернитесь в /pro для подтверждения."]
+        rows.append([InlineKeyboardButton(f"➕ Пополнить на {amount} ₽", callback_data="pro:fund")])
+    elif confirm:
+        lines += ["", f"Списать {PRO_PRICE} ₽ с баланса? Сейчас конфигов: {len(user_peers(state, uid))}. "
+                  f"Каждому добавим {PRO_BONUS} дней."]
+        rows.append([InlineKeyboardButton(f"✅ Оплатить Pro · {PRO_PRICE} ₽",
+                                          callback_data=f"pro:pay:{u.get('pro_until', 0)}")])
+        rows.append([InlineKeyboardButton("Отмена", callback_data="pro:view")])
+    else:
+        rows.append([InlineKeyboardButton(f"💎 Подключить Pro · {PRO_PRICE} ₽", callback_data="pro:confirm")])
+    if len(user_peers(state, uid)) < MAX_PEERS:
+        rows.append([InlineKeyboardButton("📱 Выбрать конфиг", callback_data="menu:root")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def pro_cmd(update, ctx):
+    state = load_state()
+    if not await gate(update, ctx, state):
+        return
+    text, buttons = pro_screen(state, update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=buttons)
+
+
+async def change_pro(uid, arg):
+    """Однократная оплата периода или выдача нового конфига по конкретной кнопке."""
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            if blocked_until(state, uid) or not is_approved(state, uid):
+                return "Покупка недоступна.", None
+            u = state["users"].setdefault(str(uid), {"name": str(uid)})
+            old_state = json.loads(json.dumps(state))
+            now = int(time.time())
+            if arg.startswith("pay:"):
+                if arg != f"pay:{u.get('pro_until', 0)}" or pro_active(state, uid):
+                    return "Эта кнопка устарела. Повторного списания нет.", None
+                if balance(state, uid) < PRO_PRICE:
+                    return "Недостаточно средств.", None
+                mine = user_peers(state, uid)
+                u.update(pro_until=now + PRO_DAYS * DAY, pro_used=len(mine), pro_notified=False)
+                debit(state, uid, "pro", PRO_PRICE, PRO_DAYS, bonus=len(mine) * PRO_BONUS)
+                for peer in mine.values():
+                    peer.update(until=max(peer["until"], now) + PRO_BONUS * DAY, warned=0, paid=True)
+                if mine:
+                    apply_or_rollback(state, old_state)
+                save_state_in_db(db, state)
+                return (f"✅ Подключили Pro за {PRO_PRICE} ₽. Конфигов продлено на {PRO_BONUS} дней: {len(mine)}.", None)
+            _, token, guide = arg.split(":", 2)
+            if (guide not in (*OS_NAMES, "router-awg") or not bonus_available(state, uid)
+                    or token != bonus_token(state, uid)):
+                return "Подарок по этой кнопке недоступен. Проверьте /configs.", None
+            if guide in OS_NAMES:
+                u["os"] = guide
+            kind = "device" if guide in OS_NAMES else "router-awg"
+            _, peer = create_peer(state, uid, now + PRO_BONUS * DAY, kind)
+            u["pro_used"] += 1
+            apply_or_rollback(state, old_state)
+            save_state_in_db(db, state)
+        return f"🎁 {title(peer)} бесплатно до {fmt_date(peer['until'])}.", peer
+
+
+async def pro_button(query, ctx, arg):
+    uid = query.from_user.id
+    state = load_state()
+    if not is_approved(state, uid):
+        await query.edit_message_text(closed_text(state, uid))
+        return
+    leave_ticket(ctx)
+    ctx.user_data.pop("pay_then", None)
+    if arg == "fund" and balance(state, uid) < PRO_PRICE and not pro_active(state, uid):
+        await topup_screen(query.message, ctx, max(TOPUP_MIN, PRO_PRICE - balance(state, uid)), query)
+        return
+    notice, peer = "", None
+    if arg.startswith("pay:") or (arg.startswith("gift:") and arg.count(":") == 2):
+        try:
+            notice, peer = await change_pro(uid, arg)
+        except Exception:
+            log.exception("не удалось применить Pro для %s", uid)
+            await query.edit_message_text("Не удалось обновить конфиги. Проверьте баланс в /pro и напишите в поддержку.")
+            return
+        state = load_state()
+        if notice.startswith("✅"):
+            await notify_admins(f"💎 {user_name(state, uid)} · ID {uid}\n{notice}")
+    text, buttons = pro_screen(state, uid, arg == "confirm")
+    await query.edit_message_text((notice + "\n\n" if notice else "") + text, reply_markup=buttons)
+    if peer:
+        await send_peer(uid, peer)
+
 
 def balance_screen(state, uid):
     u = state["users"].get(str(uid), {})
@@ -1667,11 +1876,12 @@ def balance_screen(state, uid):
     except Exception:  # бот ещё не знает своё имя
         link = ""
     text = (f"💰 Баланс: {u.get('balance', 0)} ₽\n"
-            f"Пополнение — от {TOPUP_MIN} ₽, баланс тратится на покупку и продление конфигов.\n\n"
+            f"Пополнение — от {TOPUP_MIN} ₽, с баланса можно оплатить конфиги и Pro.\n\n"
             f"👥 Пригласите {REF_NEED} друзей — получите {REF_DAYS} дней бесплатно. Друг считается, "
             f"когда оплатит VPN.\nОплатили: {n % REF_NEED}/{REF_NEED} (всего друзей: {n}).\n\n"
             f"Ваш ID: <code>{uid}</code>" + (f"\nСсылка для друга: {link}" if link else ""))
-    rows = [[InlineKeyboardButton("➕ Пополнить баланс", callback_data="top:")]]
+    rows = [[InlineKeyboardButton("➕ Пополнить баланс", callback_data="top:")],
+            [InlineKeyboardButton(BTN_PRO, callback_data="pro:view")]]
     if not u.get("ref") and not any(p["user"] == str(uid) and p["status"] == "approved"
                                     for p in state["payments"].values()):
         rows.append([InlineKeyboardButton("✏️ Меня пригласил друг", callback_data="refset:")])
@@ -1687,11 +1897,11 @@ async def balance_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
-TOPUP_AMOUNTS = (150, 300, 500, 1000)
+TOPUP_AMOUNTS = (150, PRO_PRICE, 300, 500, 1000)
 
 
 async def topup_screen(message, ctx, amount, query=None, then=None, manual=False):
-    """Реквизиты для пополнения. then — (за что, месяцев): после пополнения бот сам оплатит это с баланса."""
+    """Реквизиты для пополнения. then — (за что, месяцев, цена): после пополнения бот сам оплатит это с баланса."""
     ctx.user_data["pay_for"] = TOPUP
     ctx.user_data["pay_amount"] = amount
     then = then or ctx.user_data.get("pay_then")
@@ -1720,6 +1930,7 @@ async def topup_screen(message, ctx, amount, query=None, then=None, manual=False
         rows = [[InlineKeyboardButton("📲 Запросить реквизиты", callback_data=f"rqp:{amount}")],
                 [InlineKeyboardButton("⬅️ Другая сумма", callback_data="top:")]]
         if STARS_ON and not manual and not os.path.exists(PAY_FILE):
+            rows[0] = [InlineKeyboardButton(f"⭐️ Оплатить {stars_for(amount)} ⭐️", callback_data=f"stp:{amount}")]
             text = (f"➕ Пополнение баланса на {amount} ₽.\n\nОплатите звёздами Telegram — "
                     f"{stars_for(amount)} ⭐️, баланс пополнится сразу.{after}")
         elif STARS_ON and not manual:
@@ -1749,6 +1960,8 @@ def stars_for(amount):
 async def stars_invoice(bot, uid, amount, then):
     # payload: t:сумма:месяцев:за что — по нему после оплаты зачисляем и, если нужно, покупаем
     months, target = (then[1], then[0]) if then else (0, "")
+    if then and len(then) > 2:
+        months = f"{months}-{then[2]}"
     stars = stars_for(amount)  # число звёзд фиксируем в счёте: курс может поменяться до оплаты
     await bot.send_invoice(
         chat_id=uid, title=f"Пополнение баланса на {amount} ₽",
@@ -1776,9 +1989,11 @@ def parse_stars_payload(payload):
     # t:сумма:звёзд:мес:за что (звёзд — сколько выставили в счёте)
     stars = months
     months, _, target = target.partition(":")
-    if not months.isdigit() or int(amount) < TOPUP_MIN:
+    months, sep, quote = months.partition("-")
+    if not months.isdigit() or (sep and not quote.isdigit()) or int(amount) < TOPUP_MIN:
         return None
-    return int(amount), ((target, int(months)) if target else None), int(stars)
+    then = (target, int(months), int(quote)) if sep else (target, int(months))
+    return int(amount), then if target else None, int(stars)
 
 
 async def on_precheckout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1809,7 +2024,7 @@ async def on_stars_paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     reply_markup=KEYBOARD)
     extra = ""
     if then:
-        ok, text = await buy_with_balance(uid, then[0], int(then[1]))
+        ok, text = await buy_with_balance(uid, *then)
         extra = f"\n{text}"
         await update.message.reply_text(text)
     for admin in ADMINS:
@@ -1913,8 +2128,7 @@ async def ck_credit(num):
         pass
     extra = ""
     if p.get("then"):
-        target, months = p["then"]
-        ok, text = await buy_with_balance(uid, target, int(months))
+        ok, text = await buy_with_balance(uid, *p["then"])
         extra = f"\n{text}"
         try:
             await USER_BOT.send_message(uid, text)
@@ -2056,7 +2270,7 @@ async def buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if len(user_peers(state, update.effective_user.id)) >= MAX_PEERS and not is_admin(update.effective_user.id):
         await update.message.reply_text(
-            f"У вас уже {MAX_PEERS} конфигов — это максимум. Продлите или удалите ненужный в «{BTN_LIST}».")
+            f"У вас уже {MAX_PEERS} конфигов — это максимум. Продлите или удалите ненужный в «{BTN_LIST}». Подписка Free / Pro — /pro.")
         return
     text, buttons = root_menu(state, update.effective_user.id)
     await update.message.reply_text(text, reply_markup=buttons)
@@ -2068,7 +2282,11 @@ def trial_available(state, uid):
 
 def root_menu(state, uid):
     """Первый экран покупки; новым клиентам — с кнопкой пробного периода."""
-    text, buttons = BUY_MENU["root"]
+    text, buttons = buy_menu(state, uid)["root"]
+    if pro_active(state, uid):
+        if bonus_available(state, uid):
+            text += f"\n🎁 Выберите устройство или роутер, чтобы получить {PRO_BONUS} дней бесплатно."
+        return text, buttons
     if not trial_available(state, uid):
         return text, buttons
     trial = [InlineKeyboardButton(f"🎁 Попробовать бесплатно {TRIAL_DAYS} дня", callback_data="trial:start")]
@@ -2085,6 +2303,9 @@ async def start_trial(query, ctx):
         if not is_approved(state, user.id):
             save_state(state)
             await query.edit_message_text(closed_text(state, user.id))
+            return
+        if pro_active(state, user.id) or (len(user_peers(state, user.id)) >= MAX_PEERS and not is_admin(user.id)):
+            await query.edit_message_text("Пробный период недоступен. Проверьте конфиги в /configs и подписку в /pro.")
             return
         if not trial_available(state, user.id):
             await query.edit_message_text("Пробный период уже использован. Чтобы продолжить — оплатите конфиг.")
@@ -2141,44 +2362,48 @@ async def remember_op(user, op):
     return state
 
 
-def _buy_screen(guide, target, price, back):
-    """Экран «инструкция + купить»: подробные шаги для выбранного устройства и кнопка оплаты."""
-    return (GUIDES[guide], InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"💳 Купить — {price} ₽ за {DAYS} дней" if target != NEW else
-                              f"💳 Купить — от {PRICE} ₽/мес, год {PRICE12} ₽",
-                              callback_data=f"buy:{target}:{guide}" if guide in OS_NAMES else f"buy:{target}")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data=f"menu:{back}")],
-    ]))
+def buy_menu(state, uid):
+    month, _, year = (p for _, _, p in plans(state, NEW, uid))
+    router = price_for(state, NEW_ROUTER_AWG, uid)
 
+    def screen(guide, target, price, back):
+        rows = []
+        if bonus_available(state, uid):
+            rows.append([InlineKeyboardButton(f"🎁 Получить на {PRO_BONUS} дней за 0 ₽",
+                                              callback_data=f"pro:gift:{bonus_token(state, uid)}:{guide}")])
+        label = f"{price} ₽ за {DAYS} дней" if target != NEW else f"{price} ₽/мес, год {year} ₽"
+        rows.append([InlineKeyboardButton(f"💳 Купить — {label}", callback_data=f"buy:{target}:{guide}")])
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data=f"menu:{back}")])
+        return GUIDES[guide], InlineKeyboardMarkup(rows)
 
-# Меню покупки по шагам: устройство или роутер → конкретный вариант → инструкция и «Купить».
-BUY_MENU = {
-    "root": (f"Что подключаем? Срок — {DAYS} дней.", InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"📱 Для устройства — {PRICE} ₽", callback_data="menu:device")],
-        [InlineKeyboardButton(f"📡 Для роутера (до 5 устройств) — {ROUTER_PRICE} ₽", callback_data="menu:router")],
-        [InlineKeyboardButton("🛒 Что выбрать?", callback_data="menu:what")],
-    ])),
-    "device": ("📱 Какое устройство? Один конфиг — одно устройство.", InlineKeyboardMarkup([
-        [InlineKeyboardButton("🍏 iPhone / iPad", callback_data="menu:ios"),
-         InlineKeyboardButton("🤖 Android", callback_data="menu:android")],
-        [InlineKeyboardButton("💻 Компьютер (Windows, macOS, Linux)", callback_data="menu:pc")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data="menu:root")],
-    ])),
-    "router": ("📡 Какой у вас роутер?\n\n"
-               "Подходят только роутеры с AmneziaWG: Keenetic (KeeneticOS 4.2 и новее) и OpenWrt.\n\n"
-               "TP-Link, Asus, Xiaomi, MikroTik и роутеры провайдеров не подходят: они умеют только обычный "
-               "WireGuard, а его провайдеры режут. Для них купите конфиг «Для устройства» на каждое устройство.\n\n"
-               "Модель написана на наклейке снизу роутера.", InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ У меня Keenetic или OpenWrt", callback_data="menu:router-awg")],
-        [InlineKeyboardButton("📱 Другой роутер — купить для устройства", callback_data="menu:device")],
-        [InlineKeyboardButton("⬅️ Назад", callback_data="menu:root")],
-    ])),
-    "what": (GUIDES["what"], InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="menu:root")]])),
-    "ios": _buy_screen("ios", NEW, PRICE, "device"),
-    "android": _buy_screen("android", NEW, PRICE, "device"),
-    "pc": _buy_screen("pc", NEW, PRICE, "device"),
-    "router-awg": _buy_screen("router-awg", NEW_ROUTER_AWG, ROUTER_PRICE, "router"),
-}
+    return {
+        "root": (f"Что подключаем? Цены за {DAYS} дней · {tier(state, uid)}.", InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"📱 Для устройства — {month} ₽", callback_data="menu:device")],
+            [InlineKeyboardButton(f"📡 Для роутера (до 5 устройств) — {router} ₽", callback_data="menu:router")],
+            [InlineKeyboardButton(BTN_PRO, callback_data="pro:view")],
+            [InlineKeyboardButton("🛒 Что выбрать?", callback_data="menu:what")],
+        ])),
+        "device": ("📱 Какое устройство? Один конфиг — одно устройство.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("🍏 iPhone / iPad", callback_data="menu:ios"),
+             InlineKeyboardButton("🤖 Android", callback_data="menu:android")],
+            [InlineKeyboardButton("💻 Компьютер (Windows, macOS, Linux)", callback_data="menu:pc")],
+            [InlineKeyboardButton("⬅️ Назад", callback_data="menu:root")],
+        ])),
+        "router": ("📡 Какой у вас роутер?\n\n"
+                   "Подходят только роутеры с AmneziaWG: Keenetic (KeeneticOS 4.2 и новее) и OpenWrt.\n\n"
+                   "TP-Link, Asus, Xiaomi, MikroTik и роутеры провайдеров не подходят: они умеют только обычный "
+                   "WireGuard, а его провайдеры режут. Для них купите конфиг «Для устройства» на каждое устройство.\n\n"
+                   "Модель написана на наклейке снизу роутера.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ У меня Keenetic или OpenWrt", callback_data="menu:router-awg")],
+            [InlineKeyboardButton("📱 Другой роутер — купить для устройства", callback_data="menu:device")],
+            [InlineKeyboardButton("⬅️ Назад", callback_data="menu:root")],
+        ])),
+        "what": (GUIDES["what"].format(month=month, router=router), InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="menu:root")]])),
+        "ios": screen("ios", NEW, month, "device"),
+        "android": screen("android", NEW, month, "device"),
+        "pc": screen("pc", NEW, month, "device"),
+        "router-awg": screen("router-awg", NEW_ROUTER_AWG, router, "router"),
+    }
 
 
 async def on_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2250,7 +2475,7 @@ async def submit_payment(user, target, data, comment, reply_to, months=1, amount
         if target == TOPUP:
             price, days = int(amount or TOPUP_MIN), 0
         else:
-            months, days, price = plan(state, target, months)
+            months, days, price = plan(state, target, months, user.id)
         state["payments"][pid] = {"user": str(user.id), "target": target, "status": "pending",
                                   "price": price, "days": days, "created": int(time.time())}
         if then:
@@ -2410,6 +2635,10 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if action not in ("gwj", "gwr", "gws", "ckp", "ckc"):  # там ответ — всплывающим окном
         await query.answer()
+
+    if action == "pro":
+        await pro_button(query, ctx, arg)
+        return
 
     if action == "close":
         try:
@@ -2620,7 +2849,8 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if arg == "root":
             text, buttons = root_menu(load_state(), uid)
         else:
-            text, buttons = BUY_MENU.get(arg, BUY_MENU["root"])
+            menu = buy_menu(load_state(), uid)
+            text, buttons = menu.get(arg, menu["root"])
         await query.edit_message_text(text, reply_markup=buttons)
         return
 
@@ -2724,7 +2954,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action == "help":
         # Инструкция открывается в том же сообщении, а не новым — чат не засоряется.
         try:
-            await query.edit_message_text(GUIDES.get(arg, HELP_TEXT), reply_markup=HELP_BUTTONS,
+            await query.edit_message_text((buy_menu(load_state(), uid)["what"][0] if arg == "what" else GUIDES.get(arg, HELP_TEXT)), reply_markup=HELP_BUTTONS,
                                           parse_mode="HTML" if arg == "mode" else None)
         except Exception:
             pass  # та же инструкция уже открыта
@@ -2749,18 +2979,27 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action == "pln":
         await ask_payment(query.message, ctx, arg, load_state(), query=query)
         return
+    if action in ("bal", "topb"):
+        term, _, target = arg.partition(":")
+        m, sep, quote = term.partition("-")
+        if not m.isdigit() or (sep and not quote.isdigit()):
+            await query.edit_message_text("Откройте оплату заново.")
+            return
+        quoted = int(quote) if sep else None
     if action == "bal":
-        m, _, target = arg.partition(":")
-        await pay_from_balance(query, ctx, target, int(m))
+        await pay_from_balance(query, ctx, target, int(m), quoted)
         return
     if action in ("top", "topb"):
         need = 0
         if action == "topb":
             # «Пополнить» с экрана оплаты: после пополнения бот сам оплатит эту покупку.
-            m, _, target = arg.partition(":")
             state = load_state()
-            months, days, price = plan(state, target, int(m))
-            ctx.user_data["pay_then"] = (target, months)
+            months, days, price = plan(state, target, int(m), uid)
+            if months != int(m) or (quoted is not None and price > quoted):
+                ctx.user_data.pop("pay_then", None)
+                await pay_screen(query.message, ctx, target, months, state, query)
+                return
+            ctx.user_data["pay_then"] = (target, months, price)
             need = price - balance(state, uid)
         elif query.message.text and query.message.text.startswith("💰 Баланс"):
             ctx.user_data.pop("pay_then", None)
@@ -2772,7 +3011,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         rows = [[InlineKeyboardButton(f"{a} ₽", callback_data=f"topa:{a}") for a in amounts[i:i + 2]]
                 for i in range(0, len(amounts), 2)]
         if action == "topb":
-            rows.append([InlineKeyboardButton("⬅️ Назад", callback_data=f"per:{arg}")])
+            rows.append([InlineKeyboardButton("⬅️ Назад", callback_data=f"per:{m}:{target}")])
         hint = f"\nДля этой оплаты нужно не меньше {need} ₽." if need > TOPUP_MIN else ""
         await query.edit_message_text(f"➕ На сколько пополнить?{hint}\nНажмите сумму или напишите свою числом "
                                       f"(от {TOPUP_MIN} ₽).", reply_markup=InlineKeyboardMarkup(rows))
@@ -3032,7 +3271,7 @@ async def set_block(uid, until):
 def user_card(state, uid, hs=None):
     """Одно сообщение на клиента: все его конфиги со сроками, подключением и оператором."""
     hs = last_handshakes() if hs is None else hs
-    lines = [f"{user_name(state, uid)} · ID {uid}"]
+    lines = [f"{user_name(state, uid)} · ID {uid}", f"Подписка: {tier(state, uid)}"]
     u = state["users"].get(str(uid), {})
     extra = []
     bu = blocked_until(state, uid)
@@ -3111,25 +3350,32 @@ async def check_peer(pub, peer):
     return text + f"Пинг до сервера: {ms} мс ({grade}), потери: {loss}"
 
 
+def grant_in_state(state, uid, target, days, paid):
+    state["users"].setdefault(str(uid), {"name": str(uid)})["approved"] = True
+    if target in KIND_BY_TARGET:
+        _, peer = create_peer(state, uid, time.time() + days * DAY, KIND_BY_TARGET[target])
+    else:
+        peer = state["peers"][target]
+        peer["until"] = max(peer["until"], time.time()) + days * DAY
+        peer["warned"] = 0
+        if paid:
+            peer["paid"] = True
+    return peer
+
+
 async def grant(uid, target, days, paid=True):
-    """Выдаёт новый конфиг или продлевает имеющийся и отправляет клиенту. Возвращает текст итога."""
     async with lock:
         state = load_state()
+        if target not in KIND_BY_TARGET and target not in user_peers(state, uid):
+            return "Конфиг уже удалён клиентом — продлевать нечего."
         old_state = json.loads(json.dumps(state))
-        state["users"].setdefault(str(uid), {"name": str(uid)})["approved"] = True
-        if target in KIND_BY_TARGET:
-            pub, peer = create_peer(state, uid, time.time() + days * DAY, KIND_BY_TARGET[target])
-        else:
-            pub, peer = target, state["peers"].get(target)
-            if not peer:
-                return "Конфиг уже удалён клиентом — продлевать нечего."
-            peer["until"] = max(peer["until"], time.time()) + days * DAY
-            peer["warned"] = 0
-            if paid:
-                peer["paid"] = True  # после оплаты пометка «пробный период» уходит
+        peer = grant_in_state(state, uid, target, days, paid)
         apply_or_rollback(state, old_state)
         save_state(state)
+    return await deliver_grant(uid, target, peer, paid)
 
+
+async def deliver_grant(uid, target, peer, paid):
     head = "Оплата подтверждена!" if paid else "Подарок от администратора!"
     try:
         if target in KIND_BY_TARGET:
@@ -3596,7 +3842,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if verdict == "yes":
                 await USER_BOT.send_message(
                     int(uid), f"💰 Конфиги покупаются с баланса. Пополните его — от {TOPUP_MIN} ₽ "
-                              f"(месяц VPN — {PRICE} ₽, 3 месяца — {PRICE3} ₽, год — {PRICE12} ₽). "
+                              f"\n{price_summary(state, uid)}\n"
                               f"Можно переводом или звёздами Telegram.\n\n"
                               f"🎁 Или сначала попробуйте бесплатно {TRIAL_DAYS} дня: «{BTN_BUY}» → «Попробовать бесплатно».",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Пополнить баланс",
@@ -4050,8 +4296,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         if payment.get("then"):
-            target, months = payment["then"]
-            ok, text = await buy_with_balance(uid, target, int(months))
+            ok, text = await buy_with_balance(uid, *payment["then"])
             result += f"\n{text}"
             try:
                 await USER_BOT.send_message(uid, text)
@@ -4218,6 +4463,7 @@ async def cabinet_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if soon:
         lines.append(f"⏳ Ближайший срок: {fmt_date(soon)}")
     lines.append(f"💰 Баланс: {balance(state, uid)} ₽")
+    lines.append(f"Подписка: {tier(state, uid)}")
     await update.message.reply_text("\n".join(lines), reply_markup=CABINET_KEYBOARD)
 
 
@@ -5480,6 +5726,12 @@ async def check_expiry():
         state = load_state()
         old_state = json.loads(json.dumps(state))
         expired = False
+        for uid, u in state["users"].items():
+            until = u.get("pro_until", 0)
+            if until and until <= now and not u.get("pro_notified"):
+                u["pro_notified"] = True
+                notify.append((uid, "Срок Pro закончился. Теперь у вас Free. Оплаченные сроки конфигов "
+                                    "и подарочные дни сохранились. Снова подключить Pro — /pro.", None))
         unblocked = [uid for uid, u in state["users"].items() if 0 < u.get("blocked_until", 0) <= now]
         for uid in unblocked:
             state["users"][uid].pop("blocked_until")
@@ -5523,7 +5775,7 @@ def renew_buttons(state, pub):
     for months, days, price in plans(state, pub):
         if balance(state, uid) >= price:
             rows.append([InlineKeyboardButton(f"✅ Продлить на {months_text(months)} — {price} ₽ с баланса",
-                                              callback_data=f"bal:{months}:{pub}")])
+                                              callback_data=f"bal:{months}-{price}:{pub}")])
     rows.append([InlineKeyboardButton("🔄 Продлить / пополнить баланс", callback_data=f"pln:{pub}")])
     return InlineKeyboardMarkup(rows)
 
@@ -5880,7 +6132,7 @@ def strip_icons(markup):
             if not b.icon_custom_emoji_id:
                 return b
             for t in (BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
-                      BTN_CABINET, BTN_HOME):
+                      BTN_CABINET, BTN_PRO, BTN_HOME):
                 if plain(t) == b.text:
                     return KeyboardButton(t, **({"style": b.style} if b.style else {}))
             return KeyboardButton(b.text)
@@ -5984,8 +6236,8 @@ def build_user_app():
     app = Application.builder().bot(ScreenBot(token=TOKEN)).build()
     # Кнопки меню и команды: выход из переписки по обращению и чистый чат (прошлый экран удаляется).
     menu = filters.Text(variants(BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
-                                 BTN_CABINET, BTN_HOME)) \
-        | filters.Command(["start", "help", "news", "buy", "cabinet", "configs", "balance", "giveaway", "support"])
+                                 BTN_CABINET, BTN_PRO, BTN_HOME)) \
+        | filters.Command(["start", "help", "news", "buy", "cabinet", "configs", "balance", "pro", "giveaway", "support"])
     app.add_handler(MessageHandler(menu, user_menu_begin), group=-1)
     app.add_handler(MessageHandler(menu, screen_end), group=1)
     app.add_handler(CommandHandler("start", start))
@@ -5997,6 +6249,8 @@ def build_user_app():
     app.add_handler(MessageHandler(filters.Text(variants(BTN_BALANCE)), balance_cmd))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_GIVEAWAY)), giveaway_cmd))
     app.add_handler(CommandHandler("balance", balance_cmd))
+    app.add_handler(CommandHandler("pro", pro_cmd))
+    app.add_handler(MessageHandler(filters.Text(variants(BTN_PRO)), pro_cmd))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_CABINET)), cabinet_cmd))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_HOME)), home_cmd))
     app.add_handler(CommandHandler("cabinet", cabinet_cmd))
@@ -6066,7 +6320,7 @@ async def amain():
                 BotCommand("start", "Главное меню"), BotCommand("buy", "Купить конфиг"),
                 BotCommand("help", "Как подключить"), BotCommand("cabinet", "Личный кабинет"),
                 BotCommand("configs", "Мои конфиги"), BotCommand("balance", "Баланс и друзья"),
-                BotCommand("giveaway", "Розыгрыш"), BotCommand("news", "Что нового"),
+                BotCommand("pro", "Подписка Free / Pro"), BotCommand("giveaway", "Розыгрыш"), BotCommand("news", "Что нового"),
                 BotCommand("support", "Нужна помощь")])
         except Exception:
             log.exception("не удалось задать команды бота")
