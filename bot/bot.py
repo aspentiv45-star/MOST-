@@ -78,6 +78,7 @@ PRICE3 = int(os.environ.get("PRICE3", str(round(3 * PRICE * (100 - DISCOUNT3) / 
 PRICE12 = int(os.environ.get("PRICE12", str(round(12 * PRICE * (100 - YEAR_DISCOUNT) / 100))))  # год (1170 ₽)
 YEAR_DAYS = 365
 PRO_PRICE, PRO_DAYS, PRO_BONUS = 149, 90, 7
+PRO_DISCOUNT = 45
 TOPUP_MIN = int(os.environ.get("TOPUP_MIN", "150"))  # минимальное пополнение баланса, ₽
 # Ckassa (автоматическое пополнение). Ключи — только в /etc/most/bot.env, не в репозитории.
 CK_TOKEN = os.environ.get("CKASSA_SHOP_TOKEN", "")
@@ -641,7 +642,7 @@ def tier(state, uid):
 
 
 def pro_price(price):
-    return (price * 70 + 50) // 100  # целые рубли, 0,5 округляем вверх
+    return (price * (100 - PRO_DISCOUNT) + 50) // 100  # целые рубли, 0,5 округляем вверх
 
 
 def base_plans(state, target):
@@ -1653,7 +1654,7 @@ async def pay_screen(message, ctx, target, months, state, query=None):
     text = f"Оплата: {target_label(state, target)} — {price} ₽ за {days} дней.\n\n{warning}💰 На балансе: {bal} ₽."
     saved = saving(state, target, months, price)
     if saved:
-        text += f"\n💎 Pro −30% · на Free {price + saved} ₽. Экономия {saved} ₽."
+        text += f"\n💎 Pro −{PRO_DISCOUNT}% · на Free {price + saved} ₽. Экономия {saved} ₽."
     if target in KIND_BY_TARGET and bonus_available(state, uid):
         text += f"\n🎁 Дополнительно {PRO_BONUS} дней в подарок."
     rows = []
@@ -1755,7 +1756,7 @@ def pro_screen(state, uid, confirm=False):
     lines = [f"Подписка: {tier(state, uid)}", f"Баланс: {bal} ₽", "",
              "Free · 0 ₽ — обычные цены на конфиги.",
              f"💎 Pro · {PRO_PRICE} ₽ за 3 месяца ({PRO_DAYS} дней)",
-             "−30% на покупку и продление всех конфигов.",
+             f"−{PRO_DISCOUNT}% на покупку и продление всех конфигов. Цены округляются до целого рубля.",
              f"🎁 По {PRO_BONUS} дней каждому конфигу, включая роутеры. Действующие продлим, "
              "истёкшие включим с момента оплаты. Для нового можно взять подарок сразу или вместе с покупкой.",
              f"До {MAX_PEERS} подарков за период. Удаление конфига лимит не восстанавливает.",
