@@ -38,13 +38,15 @@ from zoneinfo import ZoneInfo
 
 import qrcode
 import split
-from telegram.error import NetworkError, TimedOut
+from telegram.error import Forbidden, NetworkError, TimedOut
 from telegram import (BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputSticker, KeyboardButton,
                       LabeledPrice,
                       LinkPreviewOptions, MenuButtonCommands,
                       ReplyKeyboardMarkup, Update)
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
+    TypeHandler,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -363,6 +365,7 @@ SUPPORT_TOPICS = {
 log = logging.getLogger("most")
 lock = asyncio.Lock()
 USER_BOT = None
+USER_APP = None
 ADMIN_BOT = None
 
 
@@ -492,6 +495,8 @@ def is_admin(uid):
 
 def is_approved(state, uid):
     """Может ли человек покупать. Кто уже платил или получал конфиги — пущен автоматически."""
+    if full_banned(state, uid):
+        return False
     if ACCESS == "open" or is_admin(uid):
         return True
     u = state["users"].get(str(uid), {})
@@ -510,8 +515,39 @@ def closed_text(state, uid):
 FOREVER = 4102444800  # 01.01.2100 — «навсегда»
 
 
+def full_banned(state, uid):
+    return bool(state["users"].get(str(uid), {}).get("full_ban"))
+
+
+async def full_ban_guard(update, ctx):
+    """Входной фильтр клиентского бота до меню, файлов и обработки старых кнопок."""
+    user = update.effective_user
+    if not user:
+        return
+    try:
+        if not full_banned(load_state(), user.id):
+            return
+    except Exception:
+        log.exception("Не удалось проверить доступ клиента")
+        raise ApplicationHandlerStop
+    ctx.user_data.clear()
+    if update.message and update.message.successful_payment:
+        # Уже оплаченные звёзды учитываем, не выдавая конфиг.
+        return
+    try:
+        if update.pre_checkout_query:
+            await update.pre_checkout_query.answer(ok=False, error_message="Доступ закрыт.")
+        elif update.callback_query:
+            await update.callback_query.answer("Доступ закрыт.", show_alert=True)
+    except Exception:
+        log.debug("Не удалось ответить на закрытый запрос", exc_info=True)
+    raise ApplicationHandlerStop
+
+
 def blocked_until(state, uid):
     """До какого времени клиент заблокирован (0 — не заблокирован)."""
+    if full_banned(state, uid):
+        return FOREVER
     until = state["users"].get(str(uid), {}).get("blocked_until", 0)
     return until if until > time.time() else 0
 
@@ -2027,10 +2063,12 @@ async def on_stars_paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u = state["users"].setdefault(str(uid), {"name": update.effective_user.full_name or str(uid)})
         u["balance"] = u.get("balance", 0) + amount
         save_state(state)
-    await update.message.reply_text(f"💰 Оплата получена, баланс пополнен на {amount} ₽. Теперь {u['balance']} ₽.",
-                                    reply_markup=KEYBOARD)
-    extra = ""
-    if then:
+    banned = full_banned(state, uid)
+    if not banned:
+        await update.message.reply_text(f"💰 Оплата получена, баланс пополнен на {amount} ₽. Теперь {u['balance']} ₽.",
+                                        reply_markup=KEYBOARD)
+    extra = "\nПолный бан. Платёж учтён без покупки." if banned else ""
+    if then and not banned:
         ok, text = await buy_with_balance(uid, *then)
         extra = f"\n{text}"
         await update.message.reply_text(text)
@@ -2235,7 +2273,7 @@ async def referral_credit(uid):
         state = load_state()
         u = state["users"].get(str(uid), {})
         rid = u.get("ref")
-        if not rid or u.get("ref_counted") or rid not in state["users"]:
+        if not rid or u.get("ref_counted") or rid not in state["users"] or full_banned(state, rid):
             return
         u["ref_counted"] = int(time.time())
         r = state["users"][rid]
@@ -3875,6 +3913,10 @@ def user_buttons(uid):
     if is_admin(uid):
         return InlineKeyboardMarkup([[copy], back])
     state = load_state()
+    rev = state["users"].get(str(uid), {}).get("ban_version", 0)
+    if full_banned(state, uid):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔓 Снять полный бан", callback_data=f"fban:lift:{uid}:{rev}")], [copy], back])
     rows = [[
         InlineKeyboardButton("➕ Продлить", callback_data=f"uact:ext:{uid}"),
         InlineKeyboardButton("⛔️ Отключить", callback_data=f"uact:take:{uid}"),
@@ -3886,10 +3928,63 @@ def user_buttons(uid):
     rows.append([InlineKeyboardButton("🔔 Показывать смешные отзывы", callback_data=f"revfeed:on:{uid}") if muted
                  else InlineKeyboardButton("🔕 Скрыть смешные отзывы", callback_data=f"revfeed:off:{uid}")])
     rows.append([InlineKeyboardButton("✅ Разблокировать", callback_data=f"unblk:{uid}") if blocked_until(state, uid)
-                 else InlineKeyboardButton("🚫 Заблокировать", callback_data=f"blk:{uid}")])
+                 else InlineKeyboardButton("🚫 Заблокировать VPN", callback_data=f"blk:{uid}")])
+    rows.append([InlineKeyboardButton("⛔ Полный бан", callback_data=f"fban:ask:{uid}:{rev}")])
     if state["users"].get(str(uid), {}).get("support_ban_until", 0) > time.time():
         rows.append([InlineKeyboardButton("🔓 Снять бан за спам", callback_data=f"unspam:{uid}")])
     return InlineKeyboardMarkup(rows + [[copy], back])
+
+
+async def full_ban_button(query, arg):
+    action, _, rest = arg.partition(":")
+    uid, _, version = rest.partition(":")
+    if (not is_admin(query.from_user.id) or not re.fullmatch(r"[1-9][0-9]{0,18}", uid)
+            or is_admin(uid) or action not in ("ask", "lift", "ban", "unban")):
+        await query.answer("Действие недоступно.", show_alert=True)
+        return
+    enable = action in ("ask", "ban")
+    confirm = action in ("ban", "unban")
+    async with lock:
+        applied = False
+        try:
+            with state_db() as db:
+                state = load_state_from_db(db)
+                u = state["users"].get(uid)
+                valid = (u is not None and version == str(u.get("ban_version", 0))
+                         and full_banned(state, uid) != enable)
+                if valid and confirm:
+                    old = json.loads(json.dumps(state))
+                    if enable:
+                        u["full_ban"] = {"admin": str(query.from_user.id), "at": int(time.time())}
+                    else:
+                        u.pop("full_ban")
+                    u["ban_version"] = int(version) + 1
+                    apply_or_rollback(state, old)
+                    applied = True
+                    save_state_in_db(db, state)
+        except Exception:
+            if applied:
+                write_server_conf(old)
+            raise
+    if not valid:
+        await query.answer("Карточка устарела. Откройте клиента заново.", show_alert=True)
+        return
+    if confirm:
+        if enable and USER_APP is not None:
+            USER_APP.drop_user_data(int(uid))
+        await query.answer("Полный бан включён." if enable else "Полный бан снят.")
+        await query.edit_message_text(user_card(state, uid), reply_markup=user_buttons(uid))
+        return
+    await query.answer()
+    label = "⛔ Включить полный бан" if enable else "🔓 Снять полный бан"
+    info = ("Отключатся все конфиги, команды, платежи, поддержка и рассылки до ручного снятия бана. "
+            "Баланс сохранится. Сроки продолжат идти." if enable else
+            "Клиент снова сможет пользоваться ботом и действующими конфигами. Отдельные ограничения сохранятся.")
+    await query.edit_message_text(
+        f"{label}?\n{user_name(state, uid)} · ID {uid}\n\n{info}",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(label, callback_data=f"fban:{'ban' if enable else 'unban'}:{uid}:{version}")],
+            [InlineKeyboardButton("Отмена", callback_data=f"uc:{uid}")]]))
 
 
 async def set_block(uid, until):
@@ -3915,13 +4010,16 @@ def user_card(state, uid, hs=None):
     hs = last_handshakes() if hs is None else hs
     lines = [f"{user_name(state, uid)} · ID {uid}", f"Подписка: {tier(state, uid)}"]
     u = state["users"].get(str(uid), {})
-    if not is_admin(uid):
+    if not is_admin(uid) and not full_banned(state, uid):
         lines.append("🔕 Смешные отзывы отключены" if u.get("reviews_muted") else "🔔 Смешные отзывы включены")
     if u.get("source", {}).get("text"):
         lines.append(f"Откуда узнал: {u['source']['text']}")
     extra = []
     bu = blocked_until(state, uid)
-    if bu:
+    if full_banned(state, uid):
+        lines.append("⛔ ПОЛНЫЙ БАН · VPN и бот отключены до ручной разблокировки")
+        bu = u.get("blocked_until", 0)
+    if bu > time.time():
         lines.append("🚫 ЗАБЛОКИРОВАН" + (" навсегда" if bu >= FOREVER else f" до {fmt_date(bu)}") + " — VPN не работает")
     if u.get("support_ban_until", 0) > time.time():
         lines.append(f"🔇 Обращения запрещены за спам до {fmt_date(u['support_ban_until'])}")
@@ -4176,7 +4274,7 @@ def waiting_items(state):
     """Кто ждёт решения админа: запросы доступа и непроверенные оплаты."""
     pending = [(pid, p) for pid, p in state["payments"].items() if p["status"] == "pending"]
     waiting = [uid for uid, u in state["users"].items()
-               if u.get("requested") and "approved" not in u and not is_approved(state, uid)]
+               if u.get("requested") and "approved" not in u and not full_banned(state, uid) and not is_approved(state, uid)]
     return waiting, pending
 
 
@@ -4268,6 +4366,8 @@ async def show_user_group(query, ctx, group, page=0):
         online = any(is_online(groups["hs"].get(k, 0)) for k in peers)
         mark = "🔌" if online else "🟢" if any(peer_active(p) for p in peers.values()) else "⚪️"
         label = f"{mark} {user_name(state, uid)[:40]}" + (f" · {len(peers)}" if len(peers) > 1 else "")
+        if full_banned(state, uid):
+            label = "⛔ " + label
         if state["users"].get(uid, {}).get("reviews_muted"):
             label += " 🔕"
         rows.append([InlineKeyboardButton(label, callback_data=f"uc:{uid}")])
@@ -4458,6 +4558,14 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await on_reviews_button(query, ctx, arg)
         return
     leave_reviews(ctx)
+
+    if action == "fban":
+        try:
+            await full_ban_button(query, arg)
+        except Exception:
+            log.exception("Ошибка управления полным баном")
+            await query.answer("Ошибка. Проверьте статус в карточке клиента и на сервере.", show_alert=True)
+        return
 
     if action == "revfeed":
         await set_review_feed(query, arg)
@@ -4825,6 +4933,9 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action in ("blk", "blks", "unblk", "unspam"):
         await query.answer()
         uid, _, minutes = arg.partition(":")
+        if full_banned(load_state(), uid):
+            await query.edit_message_text(user_card(load_state(), uid), reply_markup=user_buttons(uid))
+            return
         if action == "blk":
             await query.edit_message_text(
                 f"🚫 Заблокировать {user_name(load_state(), uid)}? Пока блокировка действует, VPN у клиента не работает.",
@@ -5020,7 +5131,7 @@ def gw_current(state):
 
 def gw_clients(state):
     """Кому рассылать: все клиенты бота, кроме админов и тех, кому отказали в доступе."""
-    return [uid for uid, u in state["users"].items() if not is_admin(uid) and u.get("approved") is not False]
+    return [uid for uid, u in state["users"].items() if not is_admin(uid) and u.get("approved") is not False and not full_banned(state, uid)]
 
 
 def roulette_text(g):
@@ -5230,7 +5341,8 @@ async def gw_finish(gid, cancel=False):
         g["end"] = int(time.time())
         if not cancel and g.get("kind") != "roulette":
             # Криптографический генератор ОС (secrets): результат нельзя ни предсказать, ни повторить.
-            g["won"] = secrets.SystemRandom().sample(g["users"], min(g["winners"], len(g["users"])))
+            entrants = [uid for uid in g["users"] if not full_banned(state, uid)]
+            g["won"] = secrets.SystemRandom().sample(entrants, min(g["winners"], len(entrants)))
         save_state(state)
     for uid, mid in g.get("msgs", {}).items():  # кнопки в объявлениях больше не нужны
         try:
@@ -5868,6 +5980,9 @@ async def admin_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def admin_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if len(ctx.args) < 2 or not ctx.args[0].isdigit():
         await update.message.reply_text("Использование: /send ID текст")
+        return
+    if full_banned(load_state(), int(ctx.args[0])):
+        await update.message.reply_text("У клиента полный бан. Сообщение не отправлено.")
         return
     await USER_BOT.send_message(int(ctx.args[0]), " ".join(ctx.args[1:]))
     await update.message.reply_text("Отправлено.")
@@ -6917,8 +7032,19 @@ async def user_menu_begin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await screen_begin(update, ctx)
 
 
+class ClientBot(ScreenBot):
+    """Останавливаем также исходящие рассылки и отложенные отправки в заблокированный чат."""
+    async def _post(self, endpoint, data=None, **kwargs):
+        chat_id = (data or {}).get("chat_id")
+        if (chat_id is not None and endpoint.startswith(("send", "editMessage", "copyMessage", "forwardMessage"))
+                and full_banned(load_state(), chat_id)):
+            raise Forbidden("Полный бан клиента")
+        return await super()._post(endpoint, data, **kwargs)
+
+
 def build_user_app():
-    app = Application.builder().bot(ScreenBot(token=TOKEN)).build()
+    app = Application.builder().bot(ClientBot(token=TOKEN)).build()
+    app.add_handler(TypeHandler(Update, full_ban_guard), group=-2)
     # Кнопки меню и команды: выход из переписки по обращению и чистый чат (прошлый экран удаляется).
     menu = filters.Text(variants(BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
                                  BTN_CABINET, BTN_PRO, BTN_HOME)) \
@@ -7001,8 +7127,9 @@ def build_admin_app():
 
 
 async def amain():
-    global USER_BOT, ADMIN_BOT
+    global USER_BOT, USER_APP, ADMIN_BOT
     user_app, admin_app = build_user_app(), build_admin_app()
+    USER_APP = user_app
     async with user_app, admin_app:
         USER_BOT, ADMIN_BOT = user_app.bot, admin_app.bot
         ICON_IDS.update(load_state()["settings"].get("icons", {}))
