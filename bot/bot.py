@@ -220,7 +220,9 @@ BTN_BUY = "➕ Купить конфиг"
 BTN_LIST = "📄 Мои конфиги"
 BTN_HELP = "❓ Как подключить"
 BTN_NEWS = "🆕 Что нового"
-BTN_SUPPORT = "🆘 Нужна помощь"
+BTN_SUPPORT = "🆘 Поддержка"
+BTN_SUPPORT_OLD = "🆘 Нужна помощь"
+SUPPORT_USERNAME = "sttfvv123"
 BTN_CLEAR = "🧹 Почистить чат"
 BTN_BALANCE = "💰 Баланс и друзья"
 BTN_GIVEAWAY = "🎉 Розыгрыш"
@@ -228,7 +230,7 @@ BTN_PRO = "💎 Подписка Free / Pro"
 BTN_CABINET = "👤 Личный кабинет"
 BTN_HOME = "⬅️ Главное меню"
 # Главное меню — только самое нужное; остальное — в «Личном кабинете».
-KEYBOARD = ReplyKeyboardMarkup([[BTN_BUY], [BTN_HELP, BTN_CABINET]], resize_keyboard=True)
+KEYBOARD = ReplyKeyboardMarkup([[BTN_BUY], [BTN_HELP, BTN_CABINET], [BTN_SUPPORT]], resize_keyboard=True)
 CABINET_KEYBOARD = ReplyKeyboardMarkup([[BTN_LIST, BTN_BALANCE], [BTN_PRO], [BTN_GIVEAWAY, BTN_NEWS], [BTN_SUPPORT, BTN_CLEAR],
                                         [BTN_HOME]], resize_keyboard=True)
 
@@ -270,7 +272,7 @@ SMART_LIST = (
     "Telegram, YouTube, Google, Instagram, WhatsApp, Facebook, X, Discord, Twitch, Reddit, TikTok, "
     "Netflix, Spotify, SoundCloud, Signal, Viber, LinkedIn, Medium, Patreon, Notion, Speedtest, нейросети "
     "(ChatGPT, Claude, Gemini, Grok, Perplexity, Midjourney и др.), игры Supercell и Roblox.\n\n"
-    "Остальное — напрямую. Чего-то не хватает — напишите в «🆘 Нужна помощь».</blockquote>"
+    f"Остальное — напрямую. Чего-то не хватает — нажмите «{BTN_SUPPORT}».</blockquote>"
 )
 
 GUIDES = {
@@ -348,10 +350,15 @@ REFUND_REASONS = {
             "если не получится, вернём деньги."),
     "own": ("↩️ Возврат: свой вопрос", "Опишите ваш вопрос одним сообщением."),
 }
-SUPPORT_TEXT = ("🆘 Выберите тему или сразу опишите проблему одним сообщением: что не работает, на каком устройстве, "
-                "через Wi-Fi или мобильный интернет. Можно прислать скриншот ошибки с подписью. "
-                "Администратор ответит здесь.\n\nЕсли передумали — напишите «отмена».")
+SUPPORT_TEXT = (
+    "🆘 Поддержка AspentivVPN\n\n"
+    f"Напишите напрямую @{SUPPORT_USERNAME} или оставьте обращение в этом боте.\n\n"
+    "Для обращения выберите тему или сразу опишите проблему одним сообщением. "
+    "Укажите устройство и тип сети (Wi-Fi или мобильная). Можно приложить скриншот с подписью.\n\n"
+    "Для отмены напишите «отмена»."
+)
 SUPPORT_BUTTONS = InlineKeyboardMarkup([
+    [InlineKeyboardButton(f"💬 Написать @{SUPPORT_USERNAME}", url=f"https://t.me/{SUPPORT_USERNAME}")],
     [InlineKeyboardButton("↩️ Вернуть средства", callback_data="rfd:")],
     [InlineKeyboardButton("🔧 Конфиг не работает", callback_data="tpc:bad")],
     [InlineKeyboardButton("✍️ Свой вопрос", callback_data="tpc:own")]])
@@ -2465,7 +2472,7 @@ async def on_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     data = bytes(await file.download_as_bytearray())
 
-    # Скриншот проблемы в «Нужна помощь» — вложение к обращению, а не оплата.
+    # Скриншот проблемы в разделе поддержки — вложение к обращению, а не оплата.
     # Все фото альбома и всё, что клиент пришлёт дальше, попадают в то же обращение.
     if ctx.user_data.get("await") == "ticket":
         ctx.user_data.pop("await")
@@ -2973,7 +2980,7 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if action == "vid" and arg in VIDEOS:
         if not await send_guide_video(query.message.chat_id, arg):
-            await query.message.reply_text("Видео-инструкция пока не загружена — напишите в «🆘 Нужна помощь».")
+            await query.message.reply_text(f"Видео-инструкция пока не загружена. Нажмите «{BTN_SUPPORT}».")
         return
 
     if action in ("rfd", "tpc"):
@@ -4956,7 +4963,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 state["users"].get(uid, {}).pop("support_ban_until", None)
                 save_state(state)
             try:
-                await USER_BOT.send_message(int(uid), "✅ Бан снят — снова можно писать в «🆘 Нужна помощь».")
+                await USER_BOT.send_message(int(uid), f"✅ Бан снят. Снова можно отправлять обращения через «{BTN_SUPPORT}».")
             except Exception:
                 pass
         await query.edit_message_text(user_card(load_state(), uid), reply_markup=user_buttons(uid))
@@ -7046,7 +7053,7 @@ def build_user_app():
     app = Application.builder().bot(ClientBot(token=TOKEN)).build()
     app.add_handler(TypeHandler(Update, full_ban_guard), group=-2)
     # Кнопки меню и команды: выход из переписки по обращению и чистый чат (прошлый экран удаляется).
-    menu = filters.Text(variants(BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
+    menu = filters.Text(variants(BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_SUPPORT_OLD, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
                                  BTN_CABINET, BTN_PRO, BTN_HOME)) \
         | filters.Command(["start", "help", "news", "buy", "cabinet", "configs", "balance", "pro", "source", "giveaway", "support"])
     app.add_handler(MessageHandler(menu, user_menu_begin), group=-1)
@@ -7075,7 +7082,7 @@ def build_user_app():
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, on_stars_paid))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_screenshot))
     # Старые кнопки из прошлой версии бота, оставшиеся у клиентов на экране.
-    app.add_handler(MessageHandler(filters.Text(variants(BTN_SUPPORT)), support_start))
+    app.add_handler(MessageHandler(filters.Text(variants(BTN_SUPPORT, BTN_SUPPORT_OLD)), support_start))
     app.add_handler(MessageHandler(filters.Text(variants(BTN_CLEAR)), clear_and_start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, user_text))
     app.add_handler(CallbackQueryHandler(on_user_button))
@@ -7140,7 +7147,7 @@ async def amain():
                 BotCommand("configs", "Мои конфиги"), BotCommand("balance", "Баланс и друзья"),
                 BotCommand("pro", "Подписка Free / Pro"), BotCommand("giveaway", "Розыгрыш"), BotCommand("news", "Что нового"),
                 BotCommand("source", "Откуда узнали о нас"),
-                BotCommand("support", "Нужна помощь")])
+                BotCommand("support", "Поддержка")])
         except Exception:
             log.exception("не удалось задать команды бота")
         # Сразу применяем сроки к серверу: после простоя бота истёкшие конфиги отключатся.
