@@ -227,12 +227,13 @@ BTN_CLEAR = "🧹 Почистить чат"
 BTN_BALANCE = "💰 Баланс и друзья"
 BTN_GIVEAWAY = "🎉 Розыгрыш"
 BTN_PRO = "💎 Подписка Free / Pro"
+BTN_BIRTHDAY = "🎂 День рождения"
 BTN_CABINET = "👤 Личный кабинет"
 BTN_HOME = "⬅️ Главное меню"
 # Главное меню — только самое нужное; остальное — в «Личном кабинете».
 KEYBOARD = ReplyKeyboardMarkup([[BTN_BUY], [BTN_HELP, BTN_CABINET], [BTN_SUPPORT]], resize_keyboard=True)
 CABINET_KEYBOARD = ReplyKeyboardMarkup([[BTN_LIST, BTN_BALANCE], [BTN_PRO], [BTN_GIVEAWAY, BTN_NEWS], [BTN_SUPPORT, BTN_CLEAR],
-                                        [BTN_HOME]], resize_keyboard=True)
+                                        [BTN_BIRTHDAY], [BTN_HOME]], resize_keyboard=True)
 
 async def clear_chat(bot, chat_id, last_id):
     """Удаляет сообщения чата от last_id назад, пачками по 100, пока удаляется хоть что-то."""
@@ -1650,7 +1651,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         + (f"Ваших конфигов: {len(mine)}, активных: {active}. Подробнее — «{BTN_CABINET}»." if mine
            else f"🎁 Попробуйте бесплатно {TRIAL_DAYS} дня: «{BTN_BUY}» → «Попробовать бесплатно»."
            if trial_available(state, update.effective_user.id) and not pro_active(state, update.effective_user.id)
-           else f"Чтобы подключиться, нажмите «{BTN_BUY}»."),
+           else f"Чтобы подключиться, нажмите «{BTN_BUY}».")
+        + birthday_hint(state, update.effective_user.id),
         reply_markup=KEYBOARD)
     if u.get("source", {}).get("status") == "new":
         await invite_source(update.effective_user.id, ctx)
@@ -2461,6 +2463,9 @@ def buy_menu(state, uid):
 
 
 async def on_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if ctx.user_data.get("await") == "birthday":
+        await update.message.reply_text("Пришлите день и месяц текстом, например 09.05, или напишите «отмена».")
+        return
     if (ctx.user_data.get("await") or "").startswith("source:"):
         await source_image(update, ctx)
         return
@@ -2690,6 +2695,11 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if until and action not in ("close", "kdone"):
         await query.answer(blocked_text(until), show_alert=True)
         return
+    if action == "bday":
+        await birthday_button(query, ctx, arg)
+        return
+    if ctx is not None:
+        birthday_leave(ctx)
     if action == "claimgift":
         await gift_claim_button(query, arg)
         return
@@ -3259,6 +3269,7 @@ ABTN_PAY = "⏳ Оплаты"
 ABTN_SOURCE = "🎁 Откуда узнали"
 ABTN_REVIEWS = "😂 День отзывов"
 ABTN_USERS = "👥 Клиенты"
+ABTN_BIRTHDAYS = "🎂 Дни рождения"
 ABTN_GIFTS = "🎁 Подарки"
 ABTN_GIVE = "💰 Выдать деньги"
 ABTN_STATS = "📊 Статистика"
@@ -3271,7 +3282,7 @@ ABTN_FORECAST = "💸 Прогноз"
 ABTN_GIVEAWAY = "🎉 Розыгрыш"
 ABTN_WARN = "⚠️ Предупреждение"
 ADMIN_KEYBOARD = ReplyKeyboardMarkup([[ABTN_PAY, ABTN_TICKETS], [ABTN_USERS, ABTN_GIVE], [ABTN_STATS, ABTN_FORECAST],
-                                      [ABTN_RESEND, ABTN_NEWS], [ABTN_POLL, ABTN_GIVEAWAY], [ABTN_SERVERS, ABTN_WARN], [ABTN_GIFTS],
+                                      [ABTN_RESEND, ABTN_NEWS], [ABTN_POLL, ABTN_GIVEAWAY], [ABTN_SERVERS, ABTN_WARN], [ABTN_GIFTS, ABTN_BIRTHDAYS],
                                       [ABTN_SOURCE, ABTN_REVIEWS], [BTN_CLEAR]],
                                      resize_keyboard=True)
 
@@ -3318,6 +3329,7 @@ def gift_leave(ctx):
 
 
 async def gift_reset(update, ctx):
+    ctx.user_data.pop("birthday_request", None)
     gift_leave(ctx)
 
 
@@ -3570,6 +3582,238 @@ async def gift_claim_button(query, key):
     if gift["pro"]:
         buttons.append([InlineKeyboardButton("💎 Моя подписка", callback_data="pro:view")])
     await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+
+
+# ---------- дни рождения ----------
+
+BIRTHDAY_TZ = ZoneInfo("Europe/Moscow")
+BIRTHDAY_INVITE = ("🎂 Когда у вас день рождения?\n\n"
+                   "Хотим поздравлять вас лично. Можно указать только день и месяц, без года. "
+                   "Дата сохранится в профиле, а в день рождения бот напомнит администраторам. "
+                   "Это добровольно. Изменить или удалить дату можно в личном кабинете.")
+BIRTHDAY_ASK = ("🎂 Напишите день и месяц рождения в формате ДД.ММ, например 09.05. Год не нужен.\n\n"
+                "Сохраним дату для напоминания администраторам о поздравлении. "
+                "Изменить или удалить её можно через /birthday. Для отмены напишите «отмена».")
+
+
+def birthday_hint(state, uid):
+    u = state["users"].get(str(uid), {})
+    if u.get("birthday") or u.get("birthday_skip") or not gift_client(state, str(uid)):
+        return ""
+    return "\n\n🎂 Хотите получать поздравления? Укажите день и месяц рождения через /birthday."
+
+
+def birthday_date(value):
+    match = re.fullmatch(r"([0-9]{1,2})[./-]([0-9]{1,2})", value.strip())
+    if not match:
+        return None
+    day, month = map(int, match.groups())
+    try:
+        return datetime(2000, month, day).strftime("%d.%m")
+    except ValueError:
+        return None
+
+
+def birthday_today(value, now):
+    if value == "29.02" and now.month == 2 and now.day == 28:
+        import calendar
+        return not calendar.isleap(now.year)
+    return value == now.strftime("%d.%m")
+
+
+def birthday_leave(ctx):
+    if ctx.user_data.get("await") == "birthday":
+        ctx.user_data.pop("await")
+
+
+def birthday_screen(state, uid, ctx, edit=False):
+    current = state["users"][uid].get("birthday")
+    if current and not edit:
+        birthday_leave(ctx)
+        return (f"🎂 День рождения · {current}\nВ этот день администраторы получат напоминание.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Изменить", callback_data="bday:edit"),
+                                       InlineKeyboardButton("Удалить дату", callback_data=f"bday:remove:{current}")]]))
+    ctx.user_data["await"] = "birthday"
+    return BIRTHDAY_ASK, InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="bday:cancel")]])
+
+
+async def birthday_cmd(update, ctx):
+    uid = str(update.effective_user.id)
+    if update.effective_chat.id != int(uid):
+        await update.message.reply_text("Откройте /birthday в личном чате с ботом.")
+        return
+    state = load_state()
+    if not gift_client(state, uid):
+        await update.message.reply_text("Раздел доступен клиентам после /start и одобрения доступа.")
+        return
+    text, markup = birthday_screen(state, uid, ctx)
+    await update.message.reply_text(text, reply_markup=markup)
+
+
+async def birthday_button(query, ctx, arg):
+    uid = str(query.from_user.id)
+    if query.message.chat_id != int(uid):
+        await query.answer("Откройте /birthday в личном чате с ботом.", show_alert=True)
+        return
+    action, _, expected = arg.partition(":")
+    async with lock:
+        state = load_state()
+        u = state["users"].get(uid, {})
+        valid = gift_client(state, uid)
+        if valid and action in ("remove", "delete", "skip"):
+            if action == "skip":
+                valid = not expected and not u.get("birthday")
+            else:
+                valid = bool(expected) and expected == u.get("birthday")
+            if valid and action in ("delete", "skip"):
+                u.pop("birthday", None)
+                u["birthday_skip"] = True
+                save_state(state)
+    if not valid:
+        await query.answer("Кнопка устарела. Проверьте /birthday.", show_alert=True)
+        return
+    await query.answer()
+    birthday_leave(ctx)
+    if action in ("open", "edit"):
+        leave_ticket(ctx)
+        ctx.user_data.pop("source_photo", None)
+        text, markup = birthday_screen(state, uid, ctx, edit=action == "edit")
+        await query.edit_message_text(text, reply_markup=markup)
+    elif action == "remove":
+        await query.edit_message_text(f"Удалить дату {expected} из профиля и отключить напоминания?",
+                                      reply_markup=InlineKeyboardMarkup([[
+                                          InlineKeyboardButton("Да, удалить", callback_data=f"bday:delete:{expected}"),
+                                          InlineKeyboardButton("Назад", callback_data="bday:open")]]))
+    else:
+        text = {"delete": "Дата удалена из профиля.", "skip": "Больше не будем спрашивать дату."}
+        await query.edit_message_text(text.get(action, "Ввод отменён.") + " Вернуться можно через /birthday.")
+
+
+async def birthday_answer(update, ctx):
+    uid = str(update.effective_user.id)
+    if update.effective_chat.id != int(uid):
+        return
+    text = update.message.text.strip()
+    if text.lower() in ("отмена", "cancel"):
+        birthday_leave(ctx)
+        await update.message.reply_text("Ввод отменён.")
+        return
+    value = birthday_date(text)
+    if not value:
+        await update.message.reply_text("Проверьте дату. Нужны только день и месяц, например 09.05. Для выхода — «отмена».")
+        return
+    async with lock:
+        state = load_state()
+        allowed = gift_client(state, uid)
+        if allowed:
+            u = state["users"][uid]
+            u["birthday"] = value
+            u.pop("birthday_skip", None)
+            save_state(state)
+    birthday_leave(ctx)
+    if allowed:
+        await update.message.reply_text(f"✅ День рождения сохранён · {value}. Изменить или удалить дату — /birthday.",
+                                        reply_markup=CABINET_KEYBOARD)
+    else:
+        await update.message.reply_text("Доступ закрыт. Дата не сохранена.")
+
+
+def birthday_invitable(state, uid):
+    u = state["users"].get(uid, {})
+    return gift_client(state, uid) and not (u.get("birthday") or u.get("birthday_skip") or u.get("birthday_invited"))
+
+
+def birthday_greet(uid, label="🎁 Поздравить"):
+    return InlineKeyboardButton(label, callback_data=f"giftto:{uid}")
+
+
+@admin_only
+async def admin_birthdays(update, ctx):
+    if update.effective_chat.id != update.effective_user.id:
+        await update.message.reply_text("Откройте /birthdays в личном чате с админ-ботом.")
+        return
+    state = load_state()
+    now = datetime.fromtimestamp(time.time(), BIRTHDAY_TZ)
+    clients = [uid for uid in state["users"] if gift_client(state, uid)]
+    dates = [uid for uid in clients if state["users"][uid].get("birthday")]
+    today = [uid for uid in dates if birthday_today(state["users"][uid]["birthday"], now)]
+    audience = [uid for uid in clients if birthday_invitable(state, uid)]
+    text = (f"🎂 Дни рождения · {now:%d.%m}\nУказали дату — {len(dates)} из {len(clients)}. "
+            f"Сегодня именинников — {len(today)}.\nНапоминания приходят с 09:00 по Москве. "
+            "Подарки отправляете вы.")
+    rows = [[birthday_greet(uid, f"🎁 {user_name(state, uid)[:35]} · {uid}")] for uid in today[:50]]
+    ctx.user_data.pop("birthday_request", None)
+    if audience:
+        token = secrets.token_hex(8)
+        ctx.user_data["birthday_request"] = (token, audience)
+        text += f"\n\nЗапрос даты для {len(audience)} чел. Предпросмотр\n\n{BIRTHDAY_INVITE}"
+        rows.extend([[InlineKeyboardButton(f"📨 Отправить запрос · {len(audience)} чел.", callback_data=f"bdask:send:{token}")],
+                     [InlineKeyboardButton("Отмена", callback_data=f"bdask:cancel:{token}")]])
+    else:
+        text += "\n\nНовых получателей для запроса нет."
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+
+
+async def birthday_broadcast(query, ctx, arg):
+    action, _, token = arg.partition(":")
+    draft = ctx.user_data.get("birthday_request")
+    if (not is_admin(query.from_user.id) or query.message.chat_id != query.from_user.id
+            or not draft or draft[0] != token or action not in ("send", "cancel")):
+        await query.answer("Откройте /birthdays заново.", show_alert=True)
+        return
+    ctx.user_data.pop("birthday_request")
+    await query.answer()
+    if action == "cancel":
+        await query.edit_message_text("Рассылка отменена.")
+        return
+    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("🎂 Указать дату", callback_data="bday:open")],
+                                    [InlineKeyboardButton("Не хочу указывать", callback_data="bday:skip")]])
+    sent = failed = 0
+    for uid in draft[1]:
+        if not birthday_invitable(load_state(), uid):
+            continue
+        try:
+            await USER_BOT.send_message(int(uid), BIRTHDAY_INVITE, reply_markup=buttons)
+        except Exception:
+            failed += 1
+        else:
+            sent += 1
+            async with lock:
+                state = load_state()
+                if uid in state["users"]:
+                    state["users"][uid]["birthday_invited"] = True
+                    save_state(state)
+        await asyncio.sleep(.06)
+    await query.edit_message_text(f"🎂 Запросов отправлено — {sent}. Не доставлено — {failed}. Статистика — /birthdays.")
+
+
+async def birthday_reminders():
+    now = datetime.fromtimestamp(time.time(), BIRTHDAY_TZ)
+    if now.hour < 9:
+        return
+    state = load_state()
+    for uid, user in state["users"].items():
+        if not birthday_today(user.get("birthday"), now) or not gift_client(state, uid):
+            continue
+        for admin in ADMINS:
+            current = load_state()
+            u = current["users"].get(uid, {})
+            if (not gift_client(current, uid) or not birthday_today(u.get("birthday"), now)
+                    or u.get("birthday_notified", {}).get(str(admin)) == now.year):
+                continue
+            try:
+                await ADMIN_BOT.send_message(admin, f"🎂 Сегодня день рождения у {user_name(current, uid)} · ID {uid}.\n"
+                                             "Поздравьте клиента и выберите подарок.",
+                                             reply_markup=InlineKeyboardMarkup([[birthday_greet(uid)]]))
+            except Exception:
+                log.warning("Не удалось доставить напоминание администратору %s", admin)
+                continue
+            async with lock:
+                latest = load_state()
+                if uid in latest["users"]:
+                    latest["users"][uid].setdefault("birthday_notified", {})[str(admin)] = now.year
+                    save_state(latest)
+            await asyncio.sleep(.06)
 
 
 # ---------- конец раздела подарков ----------
@@ -4471,6 +4715,7 @@ async def admin_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{ABTN_REVIEWS} — выбрать три отзыва, разослать альбом и выдать по 7 дней (/reviews)\n"
         f"{ABTN_SOURCE} — ответы новых клиентов и проверка скриншотов (/sources)\n"
         f"{ABTN_USERS} — клиенты и их конфиги: продлить, отключить, удалить неоплаченные; кто ждёт решения\n"
+        f"{ABTN_BIRTHDAYS} — именинники и запрос дат у клиентов (/birthdays)\n"
         f"{ABTN_GIFTS} — поздравление с днями Pro и VPN одному клиенту или всем (/gifts)\n"
         f"{ABTN_GIVE} — начислить (или списать) деньги на баланс клиента по ID\n"
         f"{ABTN_STATS} — кто подключён и трафик\n"
@@ -4866,6 +5111,9 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     action, _, arg = query.data.partition(":")
 
+    if action == "bdask":
+        await birthday_broadcast(query, ctx, arg)
+        return
     if action in ("gift", "giftto", "giftretry"):
         if ctx.user_data.get("await") == "reviews":
             ctx.user_data.pop("await", None)
@@ -4938,7 +5186,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         try:
             await USER_BOT.send_message(
-                int(uid), f"Доступ открыт! Нажмите «{BTN_BUY}»." if verdict == "yes"
+                int(uid), f"Доступ открыт! Нажмите «{BTN_BUY}»." + birthday_hint(state, uid) if verdict == "yes"
                 else "Администратор отклонил запрос доступа.", reply_markup=KEYBOARD if verdict == "yes" else None)
             if verdict == "yes":
                 await USER_BOT.send_message(
@@ -5569,6 +5817,8 @@ async def cabinet_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lines.append(f"⏳ Ближайший срок: {fmt_date(soon)}")
     lines.append(f"💰 Баланс: {balance(state, uid)} ₽")
     lines.append(f"Подписка: {tier(state, uid)}")
+    if update.effective_chat.id == uid and state["users"].get(str(uid), {}).get("birthday"):
+        lines.append(f"🎂 День рождения · {state['users'][str(uid)]['birthday']}")
     await update.message.reply_text("\n".join(lines), reply_markup=CABINET_KEYBOARD)
 
 
@@ -6627,6 +6877,9 @@ async def rename_peer(update, ctx, pub, label):
 async def user_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Свободный текст клиента: обращение, реквизиты для возврата или просто возврат в меню."""
     waiting = ctx.user_data.get("await") or ""
+    if waiting == "birthday":
+        await birthday_answer(update, ctx)
+        return
     if waiting.startswith("source:"):
         await source_answer(update, ctx)
         return
@@ -7081,6 +7334,10 @@ async def expiry_loop():
                 await delete_stale(AUTODEL_DAYS)
         except Exception as e:
             await report_error("Ошибка проверки сроков", e)
+        try:
+            await birthday_reminders()
+        except Exception:
+            log.exception("Ошибка проверки дней рождения")
         await asyncio.sleep(600)
 
 
@@ -7131,7 +7388,7 @@ async def clear_and_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 CLOSE_BUTTON = InlineKeyboardButton("✖️ Закрыть", callback_data="close:")
 # Без «Закрыть»: заявки, оплаты и обращения (их нельзя терять) и подсказка к ключу (там своя кнопка).
-NO_CLOSE = ("gift", "giftretry", "claimgift", "reviews", "acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
+NO_CLOSE = ("bday", "bdask", "gift", "giftretry", "claimgift", "reviews", "acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
 
 
 def with_close(markup):
@@ -7354,6 +7611,7 @@ async def admin_menu_begin(update, ctx):
 
 
 async def user_menu_begin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    birthday_leave(ctx)
     leave_source(ctx)
     leave_ticket(ctx)
     await screen_begin(update, ctx)
@@ -7374,8 +7632,8 @@ def build_user_app():
     app.add_handler(TypeHandler(Update, full_ban_guard), group=-2)
     # Кнопки меню и команды: выход из переписки по обращению и чистый чат (прошлый экран удаляется).
     menu = filters.Text(variants(BTN_BUY, BTN_LIST, BTN_HELP, BTN_NEWS, BTN_SUPPORT, BTN_SUPPORT_OLD, BTN_CLEAR, BTN_BALANCE, BTN_GIVEAWAY,
-                                 BTN_CABINET, BTN_PRO, BTN_HOME)) \
-        | filters.Command(["start", "help", "news", "buy", "cabinet", "configs", "balance", "pro", "source", "giveaway", "support"])
+                                 BTN_CABINET, BTN_PRO, BTN_BIRTHDAY, BTN_HOME)) \
+        | filters.Command(["start", "help", "news", "birthday", "buy", "cabinet", "configs", "balance", "pro", "source", "giveaway", "support"])
     app.add_handler(MessageHandler(menu, user_menu_begin), group=-1)
     app.add_handler(MessageHandler(menu, screen_end), group=1)
     app.add_handler(CommandHandler("start", start))
@@ -7396,6 +7654,8 @@ def build_user_app():
     app.add_handler(CommandHandler("buy", buy))
     app.add_handler(CommandHandler("configs", list_configs))
     app.add_handler(CommandHandler("giveaway", giveaway_cmd))
+    app.add_handler(CommandHandler("birthday", birthday_cmd))
+    app.add_handler(MessageHandler(filters.Text(variants(BTN_BIRTHDAY)), birthday_cmd))
     app.add_handler(CommandHandler("support", support_start))
     app.add_handler(CommandHandler("news", news_cmd))
     app.add_handler(PreCheckoutQueryHandler(on_precheckout))
@@ -7412,10 +7672,12 @@ def build_user_app():
 
 def build_admin_app():
     app = Application.builder().bot(ScreenBot(token=ADMIN_TOKEN)).build()
-    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_REVIEWS, ABTN_USERS, ABTN_GIVE, ABTN_GIFTS, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
+    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_REVIEWS, ABTN_USERS, ABTN_GIVE, ABTN_GIFTS, ABTN_BIRTHDAYS, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
                                  ABTN_POLL, ABTN_SERVERS, ABTN_FORECAST, ABTN_GIVEAWAY, ABTN_WARN, BTN_CLEAR)) | filters.Command(["start", "help"])
     admin_menu = filters.User(user_id=ADMINS, allow_empty=True) & menu
     app.add_handler(MessageHandler(admin_menu | filters.COMMAND, gift_reset), group=-2)
+    app.add_handler(CommandHandler("birthdays", admin_birthdays))
+    app.add_handler(MessageHandler(filters.Text(variants(ABTN_BIRTHDAYS)), admin_birthdays))
     app.add_handler(CommandHandler("gifts", admin_gifts))
     app.add_handler(MessageHandler(filters.Text(variants(ABTN_GIFTS)), admin_gifts))
     app.add_handler(MessageHandler(admin_menu, admin_menu_begin), group=-1)
@@ -7470,7 +7732,7 @@ async def amain():
                 BotCommand("configs", "Мои конфиги"), BotCommand("balance", "Баланс и друзья"),
                 BotCommand("pro", "Подписка Free / Pro"), BotCommand("giveaway", "Розыгрыш"), BotCommand("news", "Что нового"),
                 BotCommand("source", "Откуда узнали о нас"),
-                BotCommand("support", "Поддержка")])
+                BotCommand("birthday", "День рождения"), BotCommand("support", "Поддержка")])
         except Exception:
             log.exception("не удалось задать команды бота")
         # Сразу применяем сроки к серверу: после простоя бота истёкшие конфиги отключатся.
