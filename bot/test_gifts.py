@@ -59,7 +59,7 @@ class Gifts(unittest.IsolatedAsyncioTestCase):
         await self.click(f"giftto:{uid}", raw=True)
         await self.enter(str(pro))
         await self.enter(str(vpn))
-        await self.click("birthday")
+        await self.enter("С праздником!")
         key = self.draft()["token"]
         await self.click("send")
         return key
@@ -105,6 +105,45 @@ class Gifts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.load_state()["peers"]["5"]["until"], NOW + 9 * DAY)
         self.assertEqual(bot.load_state()["peers"]["6"], self.original["peers"]["6"])
 
+    async def test_custom_wish_edit_and_stale_preview(self):
+        await bot.admin_gifts(self.update, self.ctx)
+        for action in ("all", "7", "3"):
+            q = await self.click(action)
+        buttons = q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([b.text for row in buttons for b in row], ["Без пожелания", "Отмена"])
+        await self.enter("С праздником!")
+        old = self.draft()["token"]
+        self.assertIn("Изменить пожелание", str(self.update.message.reply_text.await_args.kwargs["reply_markup"]))
+        await self.click("edit")
+        state = bot.load_state()
+        state["users"]["99"] = dict(approved=True)
+        bot.save_state(state)
+        await self.enter("  ")
+        self.assertEqual(self.draft()["step"], "wish")
+        wish = "С Масленицей! 🥞\n\nПусть за столом соберутся все близкие!"
+        await self.enter(wish)
+        self.assertIn(wish, self.update.message.reply_text.await_args.args[0])
+        self.assertEqual(self.draft()["audience"], ["11", "12", "13"])
+        await self.click("gift:" + old + ":send", raw=True)
+        self.client.send_message.assert_not_called()
+        key = self.draft()["token"]
+        await self.click("send")
+        self.assertEqual(self.client.send_message.await_count, 3)
+        for call in self.client.send_message.await_args_list:
+            self.assertIn(wish, call.args[1])
+            self.assertNotIn("С праздником!", call.args[1])
+        self.assertIn(wish, (await bot.claim_gift(11, key))[1])
+
+    async def test_personal_wish_not_interpreted_as_button(self):
+        await self.click("giftto:11", raw=True)
+        await self.click("0")
+        await self.click("7")
+        await self.enter("С 9 Мая!\nМира и добра вашей семье.")
+        await self.click("send")
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(self.client.send_message.await_args.args[0], 11)
+        self.assertIn("С 9 Мая!\nМира и добра вашей семье.", self.client.send_message.await_args.args[1])
+
     async def test_one_config_for_new_recipient_at_claim_time(self):
         key = await self.send("13", 0, 12)
         self.assertFalse((await bot.claim_gift(11, key))[0])
@@ -149,7 +188,7 @@ class Gifts(unittest.IsolatedAsyncioTestCase):
         await self.click("7")
         await self.enter("a"*1001)
         self.assertEqual(self.draft()["step"], "wish")
-        await self.click("year")
+        await self.enter("С Новым годом!")
         key = self.draft()["token"]
         await self.click("cancel")
         await self.click("gift:" + key + ":send", raw=True)
