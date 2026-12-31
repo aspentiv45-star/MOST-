@@ -246,5 +246,145 @@ class Gifts(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bot.gift_client(state, "11"))
 
 
+
+class Birthdays(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.admin, self.client = AsyncMock(), AsyncMock()
+        self.clock = Mock(return_value=bot.datetime(2027, 5, 9, 9, tzinfo=bot.BIRTHDAY_TZ).timestamp())
+        mocks = patch.multiple(bot, STATE_DB=tmp.name + "/db", STATE_FILE=tmp.name + "/state",
+                               USER_BOT=self.client, ADMIN_BOT=self.admin, ADMINS={7, 8}, ACCESS="approve",
+                               time=Obj(time=self.clock))
+        mocks.start()
+        self.addCleanup(mocks.stop)
+        delay = patch.object(bot.asyncio, "sleep", AsyncMock())
+        delay.start()
+        self.addCleanup(delay.stop)
+        state = bot.normalize_state({})
+        for uid in ("7", "11", "12", "13", "14"):
+            state["users"][uid] = dict(name="Client" + uid, approved=uid != "14")
+        state["users"]["13"]["blocked_until"] = self.clock() + DAY
+        bot.save_state(state)
+        self.ctx = Obj(user_data={})
+        self.user = Obj(message=AsyncMock(), effective_user=Obj(id=11), effective_chat=Obj(id=11))
+        self.staff = Obj(message=AsyncMock(), effective_user=Obj(id=7), effective_chat=Obj(id=7))
+
+    async def press(self, data, uid=11, admin=False):
+        q = AsyncMock()
+        q.from_user.id = uid
+        q.message.chat_id = uid
+        q.data = data
+        handler = bot.on_admin_button if admin else bot.on_user_button
+        await handler(Obj(callback_query=q), self.ctx)
+        return q
+
+    async def enter(self, text):
+        self.user.message.text = text
+        await bot.user_text(self.user, self.ctx)
+
+    def customer(self):
+        return bot.load_state()["users"]["11"]
+
+    async def test_date_edit_invalid_input_delete_and_privacy(self):
+        self.assertIn("/birthday", bot.birthday_hint(bot.load_state(), 11))
+        self.user.effective_chat.id = -100
+        await bot.birthday_cmd(self.user, self.ctx)
+        self.assertNotIn("await", self.ctx.user_data)
+        self.user.effective_chat.id = 11
+        await bot.birthday_cmd(self.user, self.ctx)
+        for text in ("09.05.1990", "00.10", "31.04", "30/2", "xyz"):
+            await self.enter(text)
+            self.assertNotIn("birthday", self.customer())
+        await self.enter("9/5")
+        self.assertEqual(self.customer()["birthday"], "09.05")
+        self.assertNotIn("await", self.ctx.user_data)
+        self.assertFalse(bot.birthday_hint(bot.load_state(), 11))
+        await self.press("bday:edit")
+        await self.enter("29.02")
+        await self.press("bday:delete:09.05")
+        self.assertEqual(self.customer()["birthday"], "29.02")
+        await self.press("bday:remove:29.02")
+        self.assertIn("birthday", self.customer())
+        await self.press("bday:delete:29.02")
+        self.assertNotIn("birthday", self.customer())
+        self.assertFalse(bot.birthday_invitable(bot.load_state(), "11"))
+        self.admin.send_message.assert_not_called()
+
+    async def test_invite_requires_confirmation_skips_and_repeats(self):
+        await self.press("bday:skip", 12)
+        await bot.admin_birthdays(self.staff, self.ctx)
+        token, audience = self.ctx.user_data["birthday_request"]
+        self.assertEqual(audience, ["11"])
+        await self.press("bdask:send:" + token, 11, admin=True)
+        self.client.send_message.assert_not_called()
+        await self.press("bdask:cancel:" + token, 7, admin=True)
+        await self.press("bdask:send:" + token, 7, admin=True)
+        self.client.send_message.assert_not_called()
+        await bot.admin_birthdays(self.staff, self.ctx)
+        token = self.ctx.user_data["birthday_request"][0]
+        await self.press("bdask:send:" + token, 7, admin=True)
+        await self.press("bdask:send:" + token, 7, admin=True)
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(self.client.send_message.await_args.args[0], 11)
+        await bot.admin_birthdays(self.staff, self.ctx)
+        self.assertNotIn("birthday_request", self.ctx.user_data)
+        await self.press("bday:open")
+        self.assertEqual(self.ctx.user_data["await"], "birthday")
+        await self.enter("отмена")
+        self.assertNotIn("birthday", self.customer())
+
+    async def test_annual_notice_and_gift_target(self):
+        await self.press("bday:open")
+        await self.enter("09.05")
+        self.clock.return_value -= 1
+        await bot.birthday_reminders()
+        self.admin.send_message.assert_not_called()
+        self.clock.return_value += 1
+        await bot.birthday_reminders()
+        await bot.birthday_reminders()
+        self.assertEqual(self.admin.send_message.await_count, 2)
+        call = self.admin.send_message.await_args
+        self.assertIn("Client11", call.args[1])
+        button = call.kwargs["reply_markup"].inline_keyboard[0][0]
+        await self.press(button.callback_data, 7, admin=True)
+        self.assertEqual(self.ctx.user_data["gift"]["uid"], "11")
+        self.client.send_message.assert_not_called()
+        self.clock.return_value = bot.datetime(2028, 5, 9, 12, tzinfo=bot.BIRTHDAY_TZ).timestamp()
+        await bot.birthday_reminders()
+        self.assertEqual(self.admin.send_message.await_count, 4)
+
+    async def test_leap_day_and_retry_after_failed_notice(self):
+        state = bot.load_state()
+        state["users"]["11"]["birthday"] = "29.02"
+        state["users"]["14"]["birthday"] = "29.02"
+        bot.save_state(state)
+        self.clock.return_value = bot.datetime(2027, 2, 28, 12, tzinfo=bot.BIRTHDAY_TZ).timestamp()
+        self.admin.send_message.side_effect = [None, RuntimeError("offline"), None, None, None]
+        with self.assertLogs(bot.log, level="WARNING"):
+            await bot.birthday_reminders()
+        await bot.birthday_reminders()
+        self.assertEqual(self.admin.send_message.await_count, 3)
+        self.clock.return_value = bot.datetime(2028, 2, 28, 12, tzinfo=bot.BIRTHDAY_TZ).timestamp()
+        await bot.birthday_reminders()
+        self.assertEqual(self.admin.send_message.await_count, 3)
+        self.clock.return_value += DAY
+        await bot.birthday_reminders()
+        self.assertEqual(self.admin.send_message.await_count, 5)
+
+    async def test_menu_buttons_and_cancel_on_navigation(self):
+        for app, text, uid, callback in [(bot.build_user_app(), bot.BTN_BIRTHDAY, 11, bot.birthday_cmd),
+                                         (bot.build_admin_app(), bot.ABTN_BIRTHDAYS, 7, bot.admin_birthdays)]:
+            msg = {"message_id": 1, "date": 123, "text": text, "chat": {"id": uid, "type": "private"},
+                   "from": {"id": uid, "first_name": "A", "is_bot": False}}
+            update = bot.Update.de_json({"update_id": 1, "message": msg}, app.bot)
+            handler = next(h for h in app.handlers[0] if h.check_update(update))
+            self.assertIs(handler.callback, callback)
+        await bot.birthday_cmd(self.user, self.ctx)
+        with patch.object(bot, "screen_begin", AsyncMock()):
+            await bot.user_menu_begin(self.user, self.ctx)
+        self.assertNotIn("await", self.ctx.user_data)
+
+
 if __name__ == "__main__":
     unittest.main()
