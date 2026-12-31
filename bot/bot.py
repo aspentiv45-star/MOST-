@@ -1785,7 +1785,7 @@ async def pay_from_balance(query, ctx, target, months, quoted=None):
 
 def bonus_available(state, uid):
     u = state["users"].get(str(uid), {})
-    return (pro_active(state, uid) and u.get("pro_used", 0) < MAX_PEERS
+    return (pro_active(state, uid) and not u.get("pro_gift_only") and u.get("pro_used", 0) < MAX_PEERS
             and len(user_peers(state, uid)) < MAX_PEERS)
 
 
@@ -1802,7 +1802,7 @@ def pro_screen(state, uid, confirm=False):
              "Free · 0 ₽ — обычные цены на конфиги.",
              f"💎 Pro · {PRO_PRICE} ₽ за 3 месяца ({PRO_DAYS} дней)",
              f"−{PRO_DISCOUNT}% на покупку и продление всех конфигов. Цены округляются до целого рубля.",
-             f"🎁 По {PRO_BONUS} дней каждому конфигу, включая роутеры. Действующие продлим, "
+             f"🎁 При покупке Pro по {PRO_BONUS} дней каждому конфигу, включая роутеры. Действующие продлим, "
              "истёкшие включим с момента оплаты. Для нового можно взять подарок сразу или вместе с покупкой.",
              f"До {MAX_PEERS} подарков за период. Удаление конфига лимит не восстанавливает.",
              "Без автосписаний. После Pro снова действует Free.", "", "Free → Pro · экономия за тот же срок"]
@@ -1821,7 +1821,9 @@ def pro_screen(state, uid, confirm=False):
                   f"Чистая экономия: {saved - fees} ₽." if saved >= fees else
                   f"До окупаемости осталось получить скидок на {fees - saved} ₽."]
     rows = []
-    if active:
+    if active and u.get("pro_gift_only"):
+        lines.append("Сейчас действует подарочный Pro. Бонус за покупку Pro в него не входит.")
+    elif active:
         lines.append(f"Подарков выдано: {u['pro_used']} из {MAX_PEERS}. Сроки конфигов — /configs.")
     elif bal < PRO_PRICE:
         amount = max(TOPUP_MIN, PRO_PRICE - bal)
@@ -1868,7 +1870,7 @@ async def change_pro(uid, arg):
                 if balance(state, uid) < PRO_PRICE:
                     return "Недостаточно средств.", None
                 mine = user_peers(state, uid)
-                u.update(pro_until=now + PRO_DAYS * DAY, pro_used=len(mine), pro_notified=False)
+                u.update(pro_until=now + PRO_DAYS * DAY, pro_used=len(mine), pro_notified=False, pro_gift_only=False)
                 debit(state, uid, "pro", PRO_PRICE, PRO_DAYS, bonus=len(mine) * PRO_BONUS)
                 for peer in mine.values():
                     peer.update(until=max(peer["until"], now) + PRO_BONUS * DAY, warned=0, paid=True)
@@ -2688,6 +2690,9 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if until and action not in ("close", "kdone"):
         await query.answer(blocked_text(until), show_alert=True)
         return
+    if action == "claimgift":
+        await gift_claim_button(query, arg)
+        return
     if action not in ("gwj", "gwr", "gws", "ckp", "ckc"):  # там ответ — всплывающим окном
         await query.answer()
 
@@ -3254,6 +3259,7 @@ ABTN_PAY = "⏳ Оплаты"
 ABTN_SOURCE = "🎁 Откуда узнали"
 ABTN_REVIEWS = "😂 День отзывов"
 ABTN_USERS = "👥 Клиенты"
+ABTN_GIFTS = "🎁 Подарки"
 ABTN_GIVE = "💰 Выдать деньги"
 ABTN_STATS = "📊 Статистика"
 ABTN_RESEND = "📤 Разослать конфиги"
@@ -3265,7 +3271,7 @@ ABTN_FORECAST = "💸 Прогноз"
 ABTN_GIVEAWAY = "🎉 Розыгрыш"
 ABTN_WARN = "⚠️ Предупреждение"
 ADMIN_KEYBOARD = ReplyKeyboardMarkup([[ABTN_PAY, ABTN_TICKETS], [ABTN_USERS, ABTN_GIVE], [ABTN_STATS, ABTN_FORECAST],
-                                      [ABTN_RESEND, ABTN_NEWS], [ABTN_POLL, ABTN_GIVEAWAY], [ABTN_SERVERS, ABTN_WARN],
+                                      [ABTN_RESEND, ABTN_NEWS], [ABTN_POLL, ABTN_GIVEAWAY], [ABTN_SERVERS, ABTN_WARN], [ABTN_GIFTS],
                                       [ABTN_SOURCE, ABTN_REVIEWS], [BTN_CLEAR]],
                                      resize_keyboard=True)
 
@@ -3275,6 +3281,292 @@ def admin_only(func):
         if update.effective_user and is_admin(update.effective_user.id):
             await func(update, ctx)
     return wrapper
+
+
+# ---------- подарки клиентам ----------
+
+GIFT_WISHES = {
+    "year": "🎄 С Новым годом! Пусть в новом году будет больше добрых встреч, а близкие всегда будут на связи!",
+    "birthday": "🎂 С днём рождения! Желаем здоровья, радости и побольше отличных новостей от близких!",
+    "skip": "",
+}
+
+
+def gift_client(state, uid):
+    return (uid in state["users"] and not is_admin(uid) and state["users"][uid].get("approved") is not False
+            and not blocked_until(state, uid) and is_approved(state, uid))
+
+
+def gift_message(gift):
+    lines = ["🎁 Вам подарок от AspentivVPN!"]
+    if gift["wish"]:
+        lines += ["", gift["wish"]]
+    if gift["pro"]:
+        lines += ["", f"💎 Pro +{gift['pro']} дн. · скидка {PRO_DISCOUNT}% на конфиги"]
+    if gift["vpn"]:
+        lines += ["", f"⚡️ VPN +{gift['vpn']} дн. на каждый активный конфиг.",
+                  "Если активных конфигов нет, включим один на этот срок."]
+    return "\n".join(lines + ["", "Нажмите «Забрать подарок». Дни добавятся к оставшемуся сроку."])
+
+
+def gift_report(gift):
+    values = list(gift["recipients"].values())
+    pending = values.count("pending")
+    claimed = sum(isinstance(v, int) for v in values)
+    target = f"ID {gift['uid']}" if gift.get("uid") else "Всем"
+    return (f"🎁 {target} · {fmt_date(gift['created'])} · Pro +{gift['pro']} дн. · VPN +{gift['vpn']} дн.\n"
+            f"Получателей — {len(values)}, забрали — {claimed}, не доставлено — {pending}.")
+
+
+def gift_leave(ctx):
+    ctx.user_data.pop("gift", None)
+    if ctx.user_data.get("await") == "gift":
+        ctx.user_data.pop("await")
+
+
+async def gift_reset(update, ctx):
+    gift_leave(ctx)
+
+
+def gift_step(ctx, draft, step, text, rows=()):
+    token = secrets.token_hex(8)
+    draft.update(token=token, step=step)
+    ctx.user_data.update(gift=draft)
+    ctx.user_data["await"] = "gift"
+    buttons = [[InlineKeyboardButton(label, callback_data=f"gift:{token}:{value}") for label, value in row]
+               for row in [*rows, [("Отмена", "cancel")]]]
+    return text, InlineKeyboardMarkup(buttons)
+
+
+def gift_days(ctx, draft, kind):
+    label = "💎 Сколько дней Pro подарить?" if kind == "pro" else "⚡️ Сколько дней VPN добавить каждому активному конфигу?"
+    note = ("Дни Pro и VPN задаются отдельно. Бонус за покупку Pro не начисляется." if kind == "pro" else
+            "Если на момент получения нет активных конфигов, включим один.")
+    optional = kind == "pro" or draft["pro"] > 0
+    rows = [[(f"{n} дн.", str(n)) for n in group] for group in ((1, 3, 7), (14, 30, 90))]
+    if optional:
+        rows.append([("Без Pro" if kind == "pro" else "Без VPN", "0")])
+    return gift_step(ctx, draft, kind, f"{label}\n{note}\n\nВыберите срок или пришлите число от "
+                     f"{0 if optional else 1} до 3650.", rows)
+
+
+@admin_only
+async def admin_gifts(update, ctx):
+    gift_leave(ctx)
+    label = "🎁 Подарки\n\nКому отправить поздравление с кнопкой «Забрать подарок»?"
+    rows = [[("👥 Всем клиентам", "all"), ("👤 Одному", "one")]]
+    text, markup = gift_step(ctx, {}, "scope", label, rows)
+    recent = [(key, g) for key, g in load_state().get("gifts", {}).items()
+              if g["admin"] == str(update.effective_user.id)]
+    extra = []
+    for key, gift in reversed(recent[-3:]):
+        text += "\n\n" + gift_report(gift)
+        if "pending" in gift["recipients"].values():
+            extra.append([InlineKeyboardButton(f"Повторить недоставленные · {fmt_date(gift['created'])}",
+                                               callback_data=f"giftretry:{key}")])
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup([*markup.inline_keyboard, *extra]))
+
+
+def gift_input(ctx, draft, value, button=False):
+    step = draft["step"]
+    if step == "scope":
+        if button and value == "one":
+            return gift_step(ctx, draft, "uid", "👤 Пришлите Telegram ID клиента из раздела «Клиенты».")
+        if not button or value != "all":
+            return None
+        draft["uid"] = None
+        return gift_days(ctx, draft, "pro")
+    if step == "uid":
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or not gift_client(load_state(), value):
+            return gift_step(ctx, draft, "uid", "Клиент недоступен. Проверьте ID и блокировки. Пришлите ID заново.")
+        draft["uid"] = value
+        return gift_days(ctx, draft, "pro")
+    if step in ("vpn", "pro"):
+        if (not re.fullmatch(r"[0-9]{1,4}", value) or int(value) > 3650
+                or (step == "vpn" and int(value) == 0 and not draft["pro"])):
+            return gift_days(ctx, draft, step)
+        draft[step] = int(value)
+        if step == "pro":
+            return gift_days(ctx, draft, "vpn")
+        return gift_step(ctx, draft, "wish", "💌 Пришлите своё пожелание до 1000 символов или выберите вариант.",
+                         [[("🎄 С Новым годом", "year"), ("🎂 С днём рождения", "birthday")],
+                          [("Без пожелания", "skip")]])
+    if step != "wish":
+        return None
+    if button:
+        if value not in GIFT_WISHES:
+            return None
+        value = GIFT_WISHES[value]
+    elif not value or len(value) > 1000:
+        return gift_step(ctx, draft, "wish", "Пришлите пожелание от 1 до 1000 символов.")
+    state = load_state()
+    uid = draft["uid"]
+    audience = [u for u in ([uid] if uid else list(state["users"])) if gift_client(state, u)]
+    if not audience:
+        gift_leave(ctx)
+        return "Нет доступных получателей. Проверьте клиентов и откройте /gifts.", None
+    draft.update(wish=value, audience=audience)
+    who = f"{user_name(state, uid)} · ID {uid}" if uid else f"Все доступные клиенты · {len(audience)} чел."
+    preview = (f"👀 Предпросмотр · {who}\n\n{gift_message(draft)}\n\n"
+               "Каждый сможет забрать подарок один раз. Срок получения не ограничен.")
+    return gift_step(ctx, draft, "confirm", preview, [[(f"✅ Отправить · {len(audience)} чел.", "send")]])
+
+
+async def gift_publish(admin, draft):
+    token = draft["token"]
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            gifts = state.setdefault("gifts", {})
+            if token in gifts or not is_admin(admin) or draft["step"] != "confirm":
+                return False
+            audience = {u: "pending" for u in draft["audience"] if gift_client(state, u)}
+            if not audience:
+                return False
+            gifts[token] = dict(admin=str(admin), uid=draft["uid"], created=int(time.time()), pro=draft["pro"], vpn=draft["vpn"],
+                                wish=draft["wish"], recipients=audience)
+            save_state_in_db(db, state)
+    return True
+
+
+async def gift_deliver(query, key):
+    gift = load_state().get("gifts", {}).get(key)
+    if not gift or gift["admin"] != str(query.from_user.id) or not is_admin(query.from_user.id):
+        return
+    button = InlineKeyboardMarkup([[InlineKeyboardButton("🎁 Забрать подарок", callback_data=f"claimgift:{key}")]])
+    for uid, status in gift["recipients"].items():
+        if status != "pending" or not gift_client(load_state(), uid):
+            continue
+        try:
+            await USER_BOT.send_message(int(uid), gift_message(gift), reply_markup=button)
+        except Exception:
+            log.warning("Не удалось доставить подарок %s клиенту %s", key, uid)
+        else:
+            async with lock:
+                with state_db() as db:
+                    state = load_state_from_db(db)
+                    recipients = state["gifts"][key]["recipients"]
+                    if recipients.get(uid) == "pending":
+                        recipients[uid] = "sent"
+                        save_state_in_db(db, state)
+        await asyncio.sleep(.06)
+    gift = load_state()["gifts"][key]
+    retry = None
+    if "pending" in gift["recipients"].values():
+        retry = InlineKeyboardMarkup([[InlineKeyboardButton("Повторить недоставленные", callback_data=f"giftretry:{key}")]])
+    if query.data.startswith("giftretry:"):
+        await query.message.reply_text(gift_report(gift), reply_markup=retry)
+    else:
+        await query.edit_message_text(gift_report(gift), reply_markup=retry)
+
+
+async def gift_admin_button(query, ctx, action, arg):
+    if action == "giftretry":
+        await query.answer()
+        await gift_deliver(query, arg)
+        return
+    if action == "giftto":
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", arg) or not gift_client(load_state(), arg):
+            await query.answer("Этот клиент недоступен.", show_alert=True)
+            return
+        await query.answer()
+        text, markup = gift_days(ctx, {"uid": arg}, "pro")
+        await query.message.reply_text(text, reply_markup=markup)
+        return
+    key, _, value = arg.partition(":")
+    draft = ctx.user_data.get("gift")
+    if not draft or key != draft["token"]:
+        await query.answer("Кнопка устарела. Откройте /gifts.", show_alert=True)
+        return
+    await query.answer()
+    if value == "cancel":
+        gift_leave(ctx)
+        await query.edit_message_text("Подарок отменён.")
+        return
+    if value == "send" and draft["step"] == "confirm":
+        if not await gift_publish(query.from_user.id, draft):
+            gift_leave(ctx)
+            await query.edit_message_text("Рассылка уже создана или нет доступных получателей. Проверьте /gifts.")
+            return
+        gift_leave(ctx)
+        await gift_deliver(query, key)
+        return
+    screen = gift_input(ctx, draft, value, button=True)
+    if screen:
+        await query.edit_message_text(screen[0], reply_markup=screen[1])
+
+
+async def claim_gift(uid, key):
+    """Получатель и начисления фиксируются в одной транзакции. Повторный клик безопасен."""
+    uid = str(uid)
+    async with lock:
+        applied = False
+        try:
+            with state_db() as db:
+                state = load_state_from_db(db)
+                gift = state.get("gifts", {}).get(key)
+                if not gift or uid not in gift["recipients"] or not gift_client(state, uid):
+                    return False, "Подарок недоступен."
+                if isinstance(gift["recipients"][uid], int):
+                    return False, "Подарок уже получен. Проверьте /pro и /configs."
+                old = json.loads(json.dumps(state))
+                now = time.time()
+                lines = ["🎁 Подарок получен!"]
+                if gift["wish"]:
+                    lines += ["", gift["wish"], ""]
+                u = state["users"][uid]
+                if gift["pro"]:
+                    if not pro_active(state, uid):
+                        u.update(pro_gift_only=True, pro_used=0)
+                    u.update(pro_until=max(u.get("pro_until", 0), int(now)) + gift["pro"] * DAY, pro_notified=False)
+                    lines.append(f"💎 Pro до {fmt_date(u['pro_until'])} · /pro")
+                if gift["vpn"]:
+                    mine = list(user_peers(state, uid).values())
+                    active = [p for p in mine if p["until"] > now]
+                    days = gift["vpn"] * DAY
+                    if not active and mine:
+                        active = [max(mine, key=lambda p: (p.get("kind") not in ROUTER_KINDS, p["until"]))]
+                    if active:
+                        for p in active:
+                            p.update(until=max(p["until"], now) + days, warned=0)
+                    else:
+                        _, peer = create_peer(state, uid, now + days)
+                        active = [peer]
+                    lines += ["", "⚡️ Ваши конфиги · /configs"]
+                    lines += [f"{title(p)} до {fmt_date(p['until'])}" for p in active]
+                gift["recipients"][uid] = int(now)
+                if gift["vpn"]:
+                    apply_or_rollback(state, old)
+                    applied = True
+                save_state_in_db(db, state)
+        except Exception:
+            if applied:
+                write_server_conf(old)
+            raise
+    return True, "\n".join(lines)
+
+
+async def gift_claim_button(query, key):
+    try:
+        ok, text = await claim_gift(query.from_user.id, key)
+    except Exception:
+        log.exception("Ошибка начисления подарка %s", key)
+        await query.answer("Не удалось начислить подарок. Попробуйте ещё раз позже.", show_alert=True)
+        return
+    if not ok:
+        await query.answer(text, show_alert=True)
+        return
+    await query.answer("Подарок получен!")
+    gift = load_state()["gifts"][key]
+    buttons = []
+    if gift["vpn"]:
+        buttons.append([InlineKeyboardButton("📄 Мои конфиги", callback_data="cfgl:")])
+    if gift["pro"]:
+        buttons.append([InlineKeyboardButton("💎 Моя подписка", callback_data="pro:view")])
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+
+
+# ---------- конец раздела подарков ----------
 
 
 # ---------- день отзывов ----------
@@ -3939,6 +4231,8 @@ def user_buttons(uid):
     rows.append([InlineKeyboardButton("⛔ Полный бан", callback_data=f"fban:ask:{uid}:{rev}")])
     if state["users"].get(str(uid), {}).get("support_ban_until", 0) > time.time():
         rows.append([InlineKeyboardButton("🔓 Снять бан за спам", callback_data=f"unspam:{uid}")])
+    if gift_client(state, str(uid)):
+        rows.append([InlineKeyboardButton("🎁 Подарить", callback_data=f"giftto:{uid}")])
     return InlineKeyboardMarkup(rows + [[copy], back])
 
 
@@ -4171,6 +4465,7 @@ async def admin_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{ABTN_REVIEWS} — выбрать три отзыва, разослать альбом и выдать по 7 дней (/reviews)\n"
         f"{ABTN_SOURCE} — ответы новых клиентов и проверка скриншотов (/sources)\n"
         f"{ABTN_USERS} — клиенты и их конфиги: продлить, отключить, удалить неоплаченные; кто ждёт решения\n"
+        f"{ABTN_GIFTS} — поздравление с днями Pro и VPN одному клиенту или всем (/gifts)\n"
         f"{ABTN_GIVE} — начислить (или списать) деньги на баланс клиента по ID\n"
         f"{ABTN_STATS} — кто подключён и трафик\n"
         f"{ABTN_FORECAST} — ближайшие оплаты и сколько придёт, если все продлят\n"
@@ -4439,6 +4734,18 @@ async def give_money(uid, amount):
 
 @admin_only
 async def admin_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if ctx.user_data.get("await") == "gift" and ctx.user_data.get("gift"):
+        value = update.message.text.strip()
+        if value.lower() == "отмена":
+            gift_leave(ctx)
+            await update.message.reply_text("Подарок отменён.", reply_markup=ADMIN_KEYBOARD)
+            return
+        screen = gift_input(ctx, ctx.user_data["gift"], value)
+        if screen:
+            await update.message.reply_text(screen[0], reply_markup=screen[1])
+        else:
+            await update.message.reply_text("Выберите действие на кнопках выше или напишите «отмена».")
+        return
     waiting = ctx.user_data.pop("await", None)
     if waiting == "reviews":
         await add_review(update, ctx, update.message.text.strip())
@@ -4553,6 +4860,13 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     action, _, arg = query.data.partition(":")
 
+    if action in ("gift", "giftto", "giftretry"):
+        if ctx.user_data.get("await") == "reviews":
+            ctx.user_data.pop("await", None)
+            ctx.user_data.pop("review_image", None)
+        await gift_admin_button(query, ctx, action, arg)
+        return
+    gift_leave(ctx)
     if action == "close":
         await query.answer()
         try:
@@ -6811,7 +7125,7 @@ async def clear_and_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 CLOSE_BUTTON = InlineKeyboardButton("✖️ Закрыть", callback_data="close:")
 # Без «Закрыть»: заявки, оплаты и обращения (их нельзя терять) и подсказка к ключу (там своя кнопка).
-NO_CLOSE = ("reviews", "acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
+NO_CLOSE = ("gift", "giftretry", "claimgift", "reviews", "acc", "src", "origin", "ok", "no", "tk", "tku", "kdone", "close")
 
 
 def with_close(markup):
@@ -7092,9 +7406,12 @@ def build_user_app():
 
 def build_admin_app():
     app = Application.builder().bot(ScreenBot(token=ADMIN_TOKEN)).build()
-    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_REVIEWS, ABTN_USERS, ABTN_GIVE, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
+    menu = filters.Text(variants(ABTN_PAY, ABTN_SOURCE, ABTN_REVIEWS, ABTN_USERS, ABTN_GIVE, ABTN_GIFTS, ABTN_STATS, ABTN_RESEND, ABTN_NEWS, ABTN_TICKETS,
                                  ABTN_POLL, ABTN_SERVERS, ABTN_FORECAST, ABTN_GIVEAWAY, ABTN_WARN, BTN_CLEAR)) | filters.Command(["start", "help"])
     admin_menu = filters.User(user_id=ADMINS, allow_empty=True) & menu
+    app.add_handler(MessageHandler(admin_menu | filters.COMMAND, gift_reset), group=-2)
+    app.add_handler(CommandHandler("gifts", admin_gifts))
+    app.add_handler(MessageHandler(filters.Text(variants(ABTN_GIFTS)), admin_gifts))
     app.add_handler(MessageHandler(admin_menu, admin_menu_begin), group=-1)
     app.add_handler(MessageHandler(admin_menu, screen_end), group=1)
     app.add_handler(CommandHandler(["start", "help"], admin_start))
