@@ -3285,13 +3285,6 @@ def admin_only(func):
 
 # ---------- подарки клиентам ----------
 
-GIFT_WISHES = {
-    "year": "🎄 С Новым годом! Пусть в новом году будет больше добрых встреч, а близкие всегда будут на связи!",
-    "birthday": "🎂 С днём рождения! Желаем здоровья, радости и побольше отличных новостей от близких!",
-    "skip": "",
-}
-
-
 def gift_client(state, uid):
     return (uid in state["users"] and not is_admin(uid) and state["users"][uid].get("approved") is not False
             and not blocked_until(state, uid) and is_approved(state, uid))
@@ -3367,6 +3360,16 @@ async def admin_gifts(update, ctx):
     await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup([*markup.inline_keyboard, *extra]))
 
 
+def gift_wish_step(ctx, draft, error=False):
+    prompt = ("💌 Напишите пожелание одним сообщением до 1000 символов. "
+              "Можно использовать эмодзи и переносы строк. Перед отправкой вы увидите, как выглядит подарок.")
+    if error:
+        prompt = "Нужно от 1 до 1000 символов.\n\n" + prompt
+    if draft.get("wish"):
+        prompt += f"\n\nПредыдущий текст\n{draft['wish']}"
+    return gift_step(ctx, draft, "wish", prompt, [[("Без пожелания", "skip")]])
+
+
 def gift_input(ctx, draft, value, button=False):
     step = draft["step"]
     if step == "scope":
@@ -3388,20 +3391,21 @@ def gift_input(ctx, draft, value, button=False):
         draft[step] = int(value)
         if step == "pro":
             return gift_days(ctx, draft, "vpn")
-        return gift_step(ctx, draft, "wish", "💌 Пришлите своё пожелание до 1000 символов или выберите вариант.",
-                         [[("🎄 С Новым годом", "year"), ("🎂 С днём рождения", "birthday")],
-                          [("Без пожелания", "skip")]])
+        return gift_wish_step(ctx, draft)
+    if step == "confirm" and button and value == "edit":
+        return gift_wish_step(ctx, draft)
     if step != "wish":
         return None
     if button:
-        if value not in GIFT_WISHES:
+        if value != "skip":
             return None
-        value = GIFT_WISHES[value]
-    elif not value or len(value) > 1000:
-        return gift_step(ctx, draft, "wish", "Пришлите пожелание от 1 до 1000 символов.")
+        value = ""
+    elif not value.strip() or len(value) > 1000:
+        return gift_wish_step(ctx, draft, error=True)
     state = load_state()
     uid = draft["uid"]
-    audience = [u for u in ([uid] if uid else list(state["users"])) if gift_client(state, u)]
+    candidates = draft.get("audience") or ([uid] if uid else state["users"])
+    audience = [u for u in candidates if gift_client(state, u)]
     if not audience:
         gift_leave(ctx)
         return "Нет доступных получателей. Проверьте клиентов и откройте /gifts.", None
@@ -3409,7 +3413,9 @@ def gift_input(ctx, draft, value, button=False):
     who = f"{user_name(state, uid)} · ID {uid}" if uid else f"Все доступные клиенты · {len(audience)} чел."
     preview = (f"👀 Предпросмотр · {who}\n\n{gift_message(draft)}\n\n"
                "Каждый сможет забрать подарок один раз. Срок получения не ограничен.")
-    return gift_step(ctx, draft, "confirm", preview, [[(f"✅ Отправить · {len(audience)} чел.", "send")]])
+    return gift_step(ctx, draft, "confirm", preview, [
+        [("✏️ Изменить пожелание", "edit")],
+        [(f"✅ Отправить · {len(audience)} чел.", "send")]])
 
 
 async def gift_publish(admin, draft):
