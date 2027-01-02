@@ -6369,6 +6369,7 @@ async def ping_host(host, count=3):
 # На российском сервере ru-ports.sh направляет UDP-порты TUN_PORT_RANGE от основного сервера в туннель,
 # поэтому порт можно менять только здесь — у основного сервера, без доступа к российскому.
 TUN_CONF = os.path.join(os.path.dirname(CONF), "awg1.conf")
+TUN_ALERTS = os.environ.get("TUN_ALERTS", "0") == "1"
 TUN_PORT_RANGE = os.environ.get("TUN_PORT_RANGE", "")      # например 1024-9999 (после ru-ports.sh)
 TUN_ALERT_LOSS = float(os.environ.get("TUN_ALERT_LOSS", "25"))  # % потерь, при которых писать админу
 TUN_OK_LOSS = float(os.environ.get("TUN_OK_LOSS", "5"))  # «снова без потерь» — только когда потери ниже этого
@@ -6454,6 +6455,8 @@ async def pick_tunnel_port(progress):
 
 async def tunnel_loop():
     """Раз в 10 минут: потери в туннеле для российских сайтов; 2 плохие проверки подряд — сообщение админу."""
+    if not TUN_ALERTS:
+        return
     while True:
         await asyncio.sleep(600)
         if not os.path.exists(TUN_CONF) or not await unit_active("awg-quick@awg1"):
@@ -6496,7 +6499,7 @@ def _net_bytes(iface):
     return 0, 0
 
 
-async def server_status():
+async def server_status(*, include_tunnel=True):
     """Текст экрана «🖥 Серверы» и список проблем (для уведомлений)."""
     problems = []
     rc, out = await sh("ip", "-4", "route", "show", "default")
@@ -6534,7 +6537,7 @@ async def server_status():
              f"Процессор {cpu}% · память {mem_pct}% · диск {disk_pct}%",
              f"Канал сейчас: ↓{down:.0f} ↑{up:.0f} Мбит/с · с запуска сервера {total_gb:.0f} ГБ"]
 
-    if os.path.exists(os.path.join(os.path.dirname(CONF), "awg1.conf")):
+    if include_tunnel and os.path.exists(TUN_CONF):
         tping = await ping_host("10.66.0.1") if await unit_active("awg-quick@awg1") else None
         lines.append(f"🟢 туннель для российских сайтов работает · {tping} мс" if tping is not None else
                      "🔴 туннель для российских сайтов не работает (сторож пробует поднять)")
@@ -6559,7 +6562,7 @@ async def monitor_loop():
     while True:
         await asyncio.sleep(120)
         try:
-            _, problems = await server_status()
+            _, problems = await server_status(include_tunnel=TUN_ALERTS)
         except Exception:
             log.exception("проверка серверов не удалась")
             continue
