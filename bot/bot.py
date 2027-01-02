@@ -117,8 +117,8 @@ FULL_TUNNEL = "0.0.0.0/0, ::/0"
 # Режим «только заблокированное»: через VPN идут лишь эти сервисы, всё остальное (российские
 # сайты, банки) — напрямую с устройства. Около 100 сетей: больший список приложения Amnezia
 # обрабатывают плохо (зависания на Windows, обрыв правил на Linux, тормоза интерфейса).
-MODES = {"smart": "⚡️ Основной", "game": "🎮 Игровой: телефон",
-         "pcgame": "🎮 Игровой: ПК"}
+MODES = {"smart": "⚡️ Основной", "split": "🇷🇺 Умный VPN",
+         "game": "🎮 Игровой: телефон", "pcgame": "🎮 Игровой: ПК"}
 # Порт основного сервера для игрового режима: 443 принимает alt-port.sh (как QUIC его режут реже).
 GAME_PORT = os.environ.get("GAME_PORT", "443")
 # Порт «⚡️ Основного» (напрямую на основной сервер); по умолчанию тот же, что у игрового.
@@ -259,7 +259,11 @@ HELP_TEXT = (
 MODE_TEXT = (
     ("⚡️ Основной — весь трафик через сервер в Нидерландах.\n\n" if SMART_FULL else
      "⚡️ Основной — выбранные сервисы через сервер в Нидерландах.\n\n")
-    + "🎮 Игровой — минимальный пинг:\n"
+    + "🇷🇺 Умный VPN — сети Telegram, YouTube, Google, Instagram, Facebook, WhatsApp, Discord, "
+    "TikTok, X, ChatGPT и DNS через Нидерланды. Остальной трафик идёт напрямую без VPN, "
+    "включая большинство российских приложений. Сервисы могут использовать общие адреса.\n"
+    "Используйте файл в AmneziaWG. При смене адресов скачайте его заново.\n\n"
+    "🎮 Игровой — минимальный пинг:\n"
     "• телефон: игры (Brawl Stars, Roblox, CoD Mobile, Pokémon GO, Fortnite и др.) + Telegram, Discord и YouTube; "
     "App Store и Google Play — напрямую, чтобы игры качались быстро;\n"
     "• ПК: через VPN — сети Discord, включая голос, Roblox и DNS. По умолчанию игры и Steam идут напрямую. Часть адресов общая с другими сервисами.\n\n"
@@ -791,6 +795,7 @@ def obfs_params(peer, params):
 def client_conf(peer, params, host, port=None):
     allowed = (router_allowed_ips(host) if peer.get("kind") in ROUTER_KINDS else
                (FULL_TUNNEL if SMART_FULL else smart_allowed_ips()) if mode_of(peer) == "smart" else
+               selected_routes(host) if mode_of(peer) == "split" else
                smart_allowed_ips(game_only=True) if mode_of(peer) == "game" else
                pcgame_allowed_ips(host) if mode_of(peer) == "pcgame" else allowed_ips())
     lines = [
@@ -1098,6 +1103,82 @@ async def dynamic_loop():
         await asyncio.sleep(6 * 3600)
 
 
+# Separate from the legacy "smart" mode, which can be a full tunnel.
+# Use exact DNS answers on shared hosting. No default route or whole CDN ranges.
+SELECT_HOSTS = (
+    *SMART_SERVICES["ChatGPT"], *TIKTOK_HOSTS, "tiktok.com", "auth.openai.com",
+    "www.instagram.com", "www.facebook.com", "web.whatsapp.com",
+    "www.youtube.com", "youtubei.googleapis.com", "i.ytimg.com", "web.telegram.org",
+)
+SELECT_IPS = {}
+
+
+async def selected_answers(host):
+    # TikTok rotates several pools on shared CDNs. Keep individual answers only.
+    rolling = host in ("tiktok.com", "www.tiktok.com", "m.tiktok.com")
+    ips = await resolve((host,), 16 if rolling else 6)
+    if rolling and ips:
+        ips = ips | await resolve((host,), 16)
+    return ips
+
+
+async def refresh_selected():
+    # Bound DNS concurrency and retain the previous addresses on transient errors.
+    hosts = list(dict.fromkeys(SELECT_HOSTS))
+    for start in range(0, len(hosts), 6):
+        group = hosts[start:start + 6]
+        answers = await asyncio.gather(*(selected_answers(h) for h in group))
+        for name, ips in zip(group, answers):
+            public = {str(ip) for ip in map(ipaddress.IPv4Address, ips)
+                      if ip.is_global and not ip.is_multicast}
+            if public:
+                if name in TIKTOK_HOSTS or name == "tiktok.com":
+                    previous = SELECT_IPS.get(name, set()) - public
+                    public.update(sorted(previous)[:max(0, 32-len(public))])
+                SELECT_IPS[name] = public
+
+
+async def selected_loop():
+    while True:
+        try:
+            await refresh_selected()
+        except Exception:
+            log.exception("Не удалось обновить адреса для Умного VPN")
+        await asyncio.sleep(3600)
+
+
+def selected_routes(host):
+    """Only selected services use the tunnel. Unlisted destinations keep local routing."""
+    fixed = (*split.FORCE_VPN, *GAME_EXTRA_NETS, *PC_DISCORD, *TIKTOK_SEED,
+             "204.15.20.0/22", "8.34.208.0/20", "8.35.192.0/20", "64.15.112.0/20",
+             "2607:f8b0::/32", "2a03:2880::/32", *CLIENT_DNS.split(", "))
+    networks = {ipaddress.ip_network(n) for n in fixed}
+    for prefix in TIKTOK_NETS:
+        net = ipaddress.ip_network(prefix)
+        if net.is_global and not net.is_multicast and net.prefixlen >= (16 if net.version == 4 else 32):
+            networks.add(net)
+    for cache in (SELECT_IPS, PC_HOST_IPS):
+        for name, ips in cache.items():
+            if cache is PC_HOST_IPS and "discord" not in name:
+                continue
+            for addr in ips:
+                ip = ipaddress.ip_address(addr)
+                if ip.is_global and not ip.is_multicast:
+                    networks.add(ipaddress.ip_network(ip))
+    try:
+        endpoint = ipaddress.ip_network(ipaddress.ip_address(host))
+    except ValueError:  # Endpoint is a DNS name.
+        endpoint = None
+    routes = []
+    for version in (4, 6):
+        for net in ipaddress.collapse_addresses(n for n in networks if n.version == version):
+            if endpoint and endpoint.version == version and endpoint.subnet_of(net):
+                routes.extend(net.address_exclude(endpoint))
+            else:
+                routes.append(net)
+    return ",".join(map(str, routes))
+
+
 def mode_of(peer):
     return peer.get("mode") if peer.get("mode") in MODES else "smart"
 
@@ -1209,7 +1290,7 @@ def peer_variants(peer):
     """Файлы конфига: имя, адрес и порт подключения."""
     port = None
     if peer.get("kind") not in ROUTER_KINDS:
-        port = SMART_PORT if mode_of(peer) == "smart" else GAME_PORT
+        port = SMART_PORT if mode_of(peer) in ("smart", "split") else GAME_PORT
     return [(f"{file_base(peer)}.conf", ENDPOINT_HOST, port)]
 
 
@@ -1218,13 +1299,26 @@ def peer_pub(peer):
     return next((k for k, p in load_state()["peers"].items() if p.get("priv") == peer.get("priv")), None)
 
 
-def download_buttons(pub):
+def download_buttons(pub, mode=None):
+    if mode == "split":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("📄 Файл для AmneziaWG", callback_data=f"dl:file:{pub}")],
+            [InlineKeyboardButton("🔳 QR-код", callback_data=f"dl:qr:{pub}")],
+            [InlineKeyboardButton("📦 Все режимы сразу", callback_data=f"dl:allm:{pub}")],
+            [InlineKeyboardButton("⬅️ К конфигу", callback_data=f"cfg:{pub}")],
+        ])
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🍏 iPhone / 💻 Windows, Mac", callback_data=f"dl:ios:{pub}")],
         [InlineKeyboardButton("🤖 Android", callback_data=f"dl:and:{pub}")],
         [InlineKeyboardButton("📦 Все режимы сразу", callback_data=f"dl:allm:{pub}")],
         [InlineKeyboardButton("⬅️ К конфигу", callback_data=f"cfg:{pub}")],
     ])
+
+
+def mode_buttons(pub, current):
+    rows = [[InlineKeyboardButton(("✅ " if mode == current else "") + label,
+                                 callback_data=f"mset:{mode}:{pub}")] for mode, label in MODES.items()]
+    return InlineKeyboardMarkup([*rows, [back_button(pub)]])
 
 
 def back_button(pub):
@@ -1254,7 +1348,8 @@ async def show_download(query, pub, note=""):
         await show_card(query, pub, f"{note}\nСрок закончился — продлите, и конфиг заработает с новыми настройками.")
         return
     await query.edit_message_text(f"{note}\n\n📥 Скачайте новый файл и замените им старый туннель. "
-                                  "На каком устройстве?", reply_markup=download_buttons(pub))
+                                  + ("Выберите формат." if mode_of(p) == "split" else "На каком устройстве?"),
+                                  reply_markup=download_buttons(pub, mode_of(p)))
 
 
 def android_buttons(pub):
@@ -1272,9 +1367,10 @@ async def send_peer(chat_id, peer):
     if peer.get("kind") in ROUTER_KINDS or not pub:
         await deliver_peer(chat_id, peer, "all")
         return
-    await USER_BOT.send_message(chat_id, f"📥 {title(peer)}: на каком устройстве подключаете?",
-                                reply_markup=download_buttons(pub))
-    await maybe_video(chat_id, peer)
+    prompt = "добавьте файл в AmneziaWG" if mode_of(peer) == "split" else "на каком устройстве подключаете?"
+    await USER_BOT.send_message(chat_id, f"📥 {title(peer)}: {prompt}", reply_markup=download_buttons(pub, mode_of(peer)))
+    if mode_of(peer) != "split":
+        await maybe_video(chat_id, peer)
 
 
 async def remember_smart_snapshot(peer):
@@ -1327,8 +1423,8 @@ async def notify_stale_smart():
 
 # «📦 Все режимы сразу»: по файлу на режим — в приложении это отдельные туннели, клиент переключается
 # между ними сам. Ключ у всех один (это тот же конфиг), поэтому включать можно только один туннель.
-ALL_MODES = {"smart": "osn", "game": "game"}
-ALL_MODES_PC = {"smart": "osn", "pcgame": "game"}
+ALL_MODES = {"smart": "osn", "split": "split", "game": "game"}
+ALL_MODES_PC = {"smart": "osn", "split": "split", "pcgame": "game"}
 
 
 def all_modes_buttons(pub):
@@ -1357,7 +1453,11 @@ async def deliver_all_modes(chat_id, peer, fmt="amf"):
         _, host, port = peer_variants(mp)[0]
         name = f"{base[:14 - len(suffix)]}-{suffix}"  # имя туннеля на iOS — до 15 символов
         text = client_conf(mp, params, host, port)
-        if fmt == "amk":
+        if fmt == "amk" and mode == "split":
+            msg = await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()),
+                                               filename=f"{name}.conf",
+                                               caption="🇷🇺 Умный VPN · откройте файл в AmneziaWG для раздельных маршрутов.")
+        elif fmt == "amk":
             key = vpn_key(mp, params, host, port or params["ListenPort"], text)
             if len(key) < 4000:  # больше не влезает в одно сообщение Telegram
                 msg = await USER_BOT.send_message(chat_id, f"{MODES[mode]}\n<code>{key}</code>", parse_mode="HTML")
@@ -1370,8 +1470,9 @@ async def deliver_all_modes(chat_id, peer, fmt="amf"):
             if png:
                 msg = await USER_BOT.send_photo(chat_id, photo=png, caption=MODES[mode])
             else:
-                msg = await USER_BOT.send_message(chat_id, f"{MODES[mode]}: слишком длинный для QR-кода — "
-                                                           "возьмите ключ или файл.")
+                msg = await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()),
+                                                   filename=f"{name}.conf",
+                                                   caption=f"{MODES[mode]} · для QR слишком длинно, откройте файл.")
         else:
             msg = await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()),
                                                filename=f"{name}.conf", caption=MODES[mode])
@@ -1471,6 +1572,10 @@ async def deliver_peer(chat_id, peer, how):
                     rows.insert(0, [video_button("ios")])
                 await USER_BOT.send_photo(chat_id, photo=png, caption=f"QR-код: {filename}",
                                           reply_markup=InlineKeyboardMarkup(rows))
+            elif how == "qr" and mode_of(peer) == "split":
+                await USER_BOT.send_document(chat_id, document=io.BytesIO(text.encode()), filename=filename,
+                                             caption="Для QR слишком длинно. Откройте этот файл в AmneziaWG.",
+                                             reply_markup=InlineKeyboardMarkup([[CLOSE_BUTTON]]))
             elif how == "qr":
                 await USER_BOT.send_message(chat_id, f"{filename}: в этом режиме конфиг слишком длинный для QR-кода — "
                                                      "возьмите ключ или файл.",
@@ -2900,7 +3005,12 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("Эта локация отключена. Скачать конфиг для Нидерландов:",
                                           reply_markup=download_buttons(pub))
             return
-        if how == "and":
+        if how in ("and", "key") and mode_of(peer) == "split":
+            await query.edit_message_text(
+                "🇷🇺 Умный VPN · скачайте файл и импортируйте в AmneziaWG через «+». "
+                "При импорте ключа в AmneziaVPN часть маршрутов может игнорироваться.",
+                reply_markup=download_buttons(pub, "split"))
+        elif how == "and":
             await query.edit_message_text(f"🤖 {title(peer)}: как добавить?\n"
                                           "🔑 Ключ — для AmneziaVPN, проще всего.\n"
                                           "📄 Файл — для AmneziaWG.",
@@ -2910,8 +3020,8 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"📦 {title(peer)}: все режимы сразу. Как прислать?",
                                           reply_markup=all_modes_buttons(pub))
         elif how in ("nl", "back"):
-            await query.edit_message_text(f"📥 {title(peer)}: на каком устройстве подключаете?",
-                                          reply_markup=download_buttons(pub))
+            prompt = "добавьте файл в AmneziaWG" if mode_of(peer) == "split" else "на каком устройстве подключаете?"
+            await query.edit_message_text(f"📥 {title(peer)}: {prompt}", reply_markup=download_buttons(pub, mode_of(peer)))
         elif how in ("ios", "key", "file", "qr", "amk", "amq", "amf"):
             try:
                 await deliver_peer(query.message.chat_id, peer, how)
@@ -3040,8 +3150,9 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if pub in state["peers"]:
                 state["peers"][pub]["mode"] = mode
                 save_state(state)
-        await query.edit_message_text(f"✅ {title(mine[pub])}: режим «{MODES[mode]}». На каком устройстве подключаете?",
-                                      reply_markup=download_buttons(pub))
+        prompt = "Откройте файл в AmneziaWG." if mode == "split" else "На каком устройстве подключаете?"
+        await query.edit_message_text(f"✅ {title(mine[pub])}: режим «{MODES[mode]}». {prompt}",
+                                      reply_markup=download_buttons(pub, mode))
         return
 
     if action == "kdone":
@@ -3122,13 +3233,14 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         async with lock:
             state = load_state()
             p = state["peers"].get(pub)
-            if not p or p["user"] != str(uid) or mode not in MODES:
+            if not p or p["user"] != str(uid) or p.get("kind") in ROUTER_KINDS or mode not in MODES:
                 await query.edit_message_text("Конфиг не найден.")
                 return
             p["mode"] = mode
             save_state(state)
         await show_download(query, pub, f"✅ Режим: {MODES[mode]}."
-                            + (" Работают игры, Telegram, Discord и YouTube." if mode == "game" else
+                            + (" Импортируйте файл в AmneziaWG. Трафик вне списка идёт напрямую с вашего устройства." if mode == "split" else
+                               " Работают игры, Telegram, Discord и YouTube." if mode == "game" else
                                " Сети Discord, включая голос, Roblox и DNS — через VPN. На ПК импортируйте файл в AmneziaWG и перезапустите Discord." if mode == "pcgame" else ""))
         return
 
@@ -3365,31 +3477,14 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif action == "png":
         await query.edit_message_text(await check_peer(arg, peer), reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("🔄 Ещё раз", callback_data=f"png:{arg}"), back_button(arg)]]))
-    elif action == "mode":
+    elif action in ("mode", "mgame", "mback"):
+        if peer.get("kind") in ROUTER_KINDS:
+            await query.edit_message_text("Режимы доступны только для устройств.")
+            return
         cur = mode_of(peer)
-        mark = lambda on: "✅ " if on else ""
         await query.edit_message_text(
             f"🔀 {html.escape(title(peer))}: сейчас «{MODES[cur]}».\n\n" + MODE_TEXT + ("" if SMART_FULL else "\n\n" + SMART_LIST),
-            parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(mark(cur == "smart") + MODES["smart"], callback_data=f"mset:smart:{arg}")],
-                [InlineKeyboardButton(mark(cur in ("game", "pcgame")) + "🎮 Игровой", callback_data=f"mgame:{arg}")],
-                [back_button(arg)],
-            ]))
-    elif action == "mgame":
-        cur = mode_of(peer)
-        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(("✅ " if cur == "game" else "") + "📱 Для телефона", callback_data=f"mset:game:{arg}")],
-            [InlineKeyboardButton(("✅ " if cur == "pcgame" else "") + "💻 Для ПК", callback_data=f"mset:pcgame:{arg}")],
-            [InlineKeyboardButton("⬅️ Назад", callback_data=f"mback:{arg}")],
-        ]))
-    elif action == "mback":
-        cur = mode_of(peer)
-        mark = lambda on: "✅ " if on else ""
-        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(mark(cur == "smart") + MODES["smart"], callback_data=f"mset:smart:{arg}")],
-            [InlineKeyboardButton(mark(cur in ("game", "pcgame")) + "🎮 Игровой", callback_data=f"mgame:{arg}")],
-            [back_button(arg)],
-        ]))
+            parse_mode="HTML", reply_markup=mode_buttons(arg, cur))
     elif action == "ads":
         await show_card(query, arg, "DNS-фильтр отключён. Скачайте обновлённый конфиг.")
     elif action == "opc":
@@ -3400,9 +3495,10 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not peer_active(peer):
             await show_card(query, arg, "Срок закончился — сначала продлите.")
             return
-        await query.edit_message_text(f"📥 {title(peer)}: на каком устройстве подключаете?",
-                                      reply_markup=download_buttons(arg))
-        await maybe_video(query.message.chat_id, peer)
+        prompt = "добавьте файл в AmneziaWG" if mode_of(peer) == "split" else "на каком устройстве подключаете?"
+        await query.edit_message_text(f"📥 {title(peer)}: {prompt}", reply_markup=download_buttons(arg, mode_of(peer)))
+        if mode_of(peer) != "split":
+            await maybe_video(query.message.chat_id, peer)
     elif action == "del":
         await query.edit_message_text(
             f"Удалить {title(peer)}? Оплаченные дни не вернутся.",
@@ -6627,6 +6723,7 @@ async def resend_confirm(update, ctx):
         "• Все сразу — кнопка на каждый конфиг клиента, файл по нажатию.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(MODES["smart"], callback_data="resend:m:smart")],
+            [InlineKeyboardButton(MODES["split"], callback_data="resend:m:split")],
             [InlineKeyboardButton(MODES["game"], callback_data="resend:m:game"),
              InlineKeyboardButton(MODES["pcgame"], callback_data="resend:m:pcgame")],
             [InlineKeyboardButton("📦 Все сразу", callback_data="resend:yes")],
@@ -7915,6 +8012,7 @@ async def amain():
         except Exception:
             log.exception("не удалось задать кнопку меню")
         tasks = [asyncio.create_task(expiry_loop()), asyncio.create_task(split_loop()),
+                 asyncio.create_task(selected_loop()),
                  asyncio.create_task(dynamic_loop()), asyncio.create_task(monitor_loop()),
                  asyncio.create_task(tunnel_loop()), asyncio.create_task(giveaway_loop()),
                  asyncio.create_task(waiting_loop()), asyncio.create_task(backup_loop()),
