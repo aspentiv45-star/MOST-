@@ -14,14 +14,14 @@ root=/opt/most-ocr
 dir=$(mktemp -d /opt/most/ocr-update.XXXXXXXX)
 cp -p bot.py "$dir/previous.py"
 echo "Резервная копия: $dir/previous.py"
-base=https://raw.githubusercontent.com/aspentiv45-star/MOST-/5fa86d98a75af36400b29e6bd682ad8a043f0086/bot
+base=https://raw.githubusercontent.com/aspentiv45-star/MOST-/dafa087226923e1858d8576a10e96caeaf046cc0/bot
 fetch_checked() {
     curl -fsSL --retry 2 --max-time 90 "$base/$1" -o "$dir/$2"
     echo "$3  $dir/$2" | sha256sum -c -
 }
-fetch_checked bot.py release.py 701ac8de3c8b87c29b680a6d49d96ccf186d566ba5373bc0554bbc2abfeb591e
-fetch_checked receipt_ocr.py receipt_ocr.py 44b545d5d6b4e07f13a71fd2dc11034fbf5826ed8ff423b7d1a5b6e8d28b4b0c
-fetch_checked test_receipts.py test_receipts.py 2ca2a6678d3d624e36851b4ce6035196035c811ccbfbdd0fa7383f4622fbef67
+fetch_checked bot.py release.py 382c6eeb2b02a968a9ec670dae06e7cc7be78ea7da931e054d6115a5fe964421
+fetch_checked receipt_ocr.py receipt_ocr.py e70a6b5592638f30aa53a6e3a87ddca60a23f8aa2e753da2e2d35cb70e0345e3
+fetch_checked test_receipts.py test_receipts.py a3867e50f4d800b31482689afb175f1ea391e57ae682eb4e951a70a3e7b070ae
 venv/bin/python -I - "$dir/previous.py" "$dir/release.py" "$dir/bot.py" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -68,8 +68,7 @@ change('''            r["at"] = time.time()
             save_state(state)''')
 change('''на {r['amount']} ₽:\\n\\n{pay_text()}''','''на {r['amount']} ₽:\\n\\n{details}''')
 change('                         "Реквизиты действуют 24 часа.")',
-       '                         "Реквизиты действуют 24 часа." + (" Для быстрой проверки на чеке должны быть видны сумма, "\n'
-       '                         "статус, дата, время, телефон получателя и номер операции СБП." if ocr_installed() else ""))')
+       '                         "Реквизиты действуют 24 часа." + (" На скриншоте должна быть хорошо видна сумма перевода в рублях." if ocr_installed() else ""))')
 change('''        if p.get("photo"):
             await message.reply_photo(p["photo"], caption=caption, reply_markup=payment_buttons(pid))''',
        '''        if p.get("target") == TOPUP:
@@ -126,7 +125,7 @@ if [[ -f receipt_ocr.py ]] && ! cmp -s receipt_ocr.py "$dir/receipt_ocr.py"; the
     echo 'Найдена другая версия receipt_ocr.py. Установка остановлена.'; exit 1
 fi
 if [[ -f "$root/ready" ]] && cmp -s "$root/worker.py" "$dir/receipt_ocr.py" && cmp -s "$dir/bot.py" bot.py && cmp -s receipt_ocr.py "$dir/receipt_ocr.py"; then
-    echo 'EasyOCR уже установлен. /ocr в админ-боте покажет статус.'; exit 0
+    echo 'OCR суммы уже установлен. /ocr в админ-боте покажет статус.'; exit 0
 fi
 [[ ! -L "$root" && ( ! -e "$root" || -f "$root/.most-ocr" ) ]] || {
     echo 'Каталог /opt/most-ocr занят. Бот не изменён.'; exit 1;
@@ -137,57 +136,65 @@ fi
 mem=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
 disk=$(df -Pk /opt | awk 'END {print $4}')
 echo "Доступно памяти $((mem / 1024)) МиБ, диска $((disk / 1024)) МиБ."
-if (( mem < 1370000 )); then
-    echo 'Мало доступной памяти для безопасного запуска EasyOCR. Бот не изменён.'; exit 1
+if (( mem < 524288 || disk < 262144 )); then
+    echo 'Нужно 512 МиБ доступной памяти и 256 МиБ на диске. Бот не изменён.'; exit 1
 fi
-if [[ ! -x "$root/venv/bin/python" ]] && (( disk < 3145728 )); then
-    echo 'Нужно 3 ГиБ свободного места для установки. Бот не изменён.'; exit 1
-fi
+venv/bin/python -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3,12) else 1)' || {
+    echo 'Эта сборка для Python 3.12, Ubuntu 24.04 x86_64. Бот не изменён.'; exit 1;
+}
 (
     umask 022
-    install -d -m 755 "$root" "$root/models"
+    install -d -m 755 "$root" "$root/amount-models"
     touch "$root/.most-ocr"
-    if [[ ! -x "$root/venv/bin/python" ]]; then
-        venv/bin/python -m venv "$root/venv"
+    envdir="$root/amount-venv"
+    if [[ ! -x "$envdir/bin/python" ]]; then
+        venv/bin/python -I -m venv "$envdir"
     fi
-    echo 'Загружаю EasyOCR и CPU-версию PyTorch. Это может занять несколько минут.'
-    "$root/venv/bin/python" -m pip install -q --no-cache-dir --only-binary=:all: --timeout 120 \
-        --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
-        'torch==2.8.0+cpu' 'torchvision==0.23.0+cpu'
-    "$root/venv/bin/python" -m pip install -q --no-cache-dir --only-binary=:all: --timeout 120 'easyocr==1.7.2'
-    "$root/venv/bin/python" -m pip check
+    echo 'Ставлю локальный OCR для суммы. PyTorch не нужен.'
+    "$envdir/bin/python" -I -m pip --disable-pip-version-check install -q --no-cache-dir --only-binary=:all: --timeout 90 --require-hashes -r /dev/stdin <<'REQ'
+tesserocr==2.13.0 --hash=sha256:a3e260356d153c080b1af169ea5858a3abfe71c86765b0aea32251295183dceb
+pillow==12.2.0 --hash=sha256:62f5409336adb0663b7caa0da5c7d9e7bdbaae9ce761d34669420c2a801b2780
+REQ
+    "$envdir/bin/python" -I -m pip check
     model() {
-        local file="$root/models/$2.pth"
-        if [[ ! -f "$file" ]] || ! echo "$3  $file" | sha256sum --status -c -; then
-            curl -fsSL --retry 2 --max-time 300 "https://github.com/JaidedAI/EasyOCR/releases/download/$1/$2.zip" -o "$dir/$2.zip"
-            echo "$4  $dir/$2.zip" | sha256sum -c -
-            venv/bin/python -I - "$dir/$2.zip" "$file" "$2.pth" <<'PY'
-import sys, zipfile, shutil
-with zipfile.ZipFile(sys.argv[1]) as z, z.open(sys.argv[3]) as inp, open(sys.argv[2], "wb") as out:
-    shutil.copyfileobj(inp, out)
-PY
-            echo "$3  $file" | sha256sum -c -
-            chmod 644 "$file"
-            unlink "$dir/$2.zip"
+        local file="$root/amount-models/$1.traineddata"
+        if [[ ! -f "$file" ]] || ! echo "$2  $file" | sha256sum --status -c -; then
+            curl -fsSL --retry 2 --max-time 120 "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/88169441a5a6de8aa40939d709b3db1ab4270774/$1.traineddata" -o "$dir/$1.traineddata"
+            echo "$2  $dir/$1.traineddata" | sha256sum -c -
+            install -m 644 "$dir/$1.traineddata" "$file"
         fi
     }
-    model pre-v1.1.6 craft_mlt_25k 4a5efbfb48b4081100544e75e1e2b57f8de3d84f213004b14b85fd4b3748db17 8dc6a1c703a89ed56308ef742d26ebd45c656248cbbbda6e7fe60e569f873e65
-    model v1.6.1 cyrillic_g2 48d0f3b58f28aa64651ab1032cc2d498c4de25135829668e87c14e7a07529f29 34060353accfadd4e429f28d392f88cf70c2fc9d2633710a3b00c21412dc627b
+    model eng 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
+    model rus e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225
     install -m 644 "$dir/receipt_ocr.py" "$root/worker.py"
 )
-echo 'Проверяю запуск распознавания в изолированном процессе...'
-venv/bin/python -I - "$dir" <<'PY'
+echo 'Проверяю распознавание 150 ₽ рядом с рекламой 500 ₽...'
+"$root/amount-venv/bin/python" -I - "$dir" <<'PY'
 import io, json, subprocess, sys
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 sys.path.insert(0,sys.argv[1])
 import receipt_ocr
-image = Image.new("RGB",(640,360),"white")
-ImageDraw.Draw(image).text((40,60),"TEST 12345",fill="black")
+image = Image.new("RGB",(520,260),"#1c1c1e")
+d = ImageDraw.Draw(image)
+d.text((50,40),"- 150 P",font=ImageFont.load_default(size=60),fill="white")
+d.text((50,170),"BONUS 500 P",font=ImageFont.load_default(size=25),fill="white")
 buf = io.BytesIO()
 image.save(buf, format="PNG")
-data = subprocess.check_output(receipt_ocr.command(), input=buf.getvalue(), timeout=120)
-if not isinstance(json.loads(data), list):
-    sys.exit("Не удалось запустить EasyOCR. Бот не изменён.")
+cmd = receipt_ocr.command()
+cmd.remove("--quiet")
+try:
+    proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, timeout=55, cwd="/")
+except subprocess.TimeoutExpired:
+    sys.exit("OCR: превышено время проверки. Бот не изменён.")
+try:
+    valid = not proc.returncode and receipt_ocr.inspect(json.loads(proc.stdout), 150)["match"]
+except (ValueError, KeyError, TypeError):
+    valid = False
+if not valid:
+    # Only the synthetic test is logged. Production recognition discards stderr.
+    print(proc.stderr.decode(errors="replace")[-1400:], file=sys.stderr)
+    sys.exit(f"OCR: тест не пройден (код {proc.returncode}). Бот не изменён.")
+print("OCR OK · тестовая сумма 150 ₽")
 PY
 cmp -s "$dir/previous.py" bot.py || { echo 'Пока шла установка, файл бота изменился. Замена отменена.'; exit 1; }
 cp -p "$dir/previous.py" "$dir/staged"
@@ -197,7 +204,7 @@ mv -f "$dir/module" receipt_ocr.py
 touch "$root/ready"
 mv -f "$dir/staged" bot.py
 if systemctl restart most-bot && sleep 5 && systemctl is-active --quiet most-bot; then
-    echo 'Готово. В админ-боте проверьте /ocr. Лимит 500 ₽ на клиента за 24 ч. Отключение автозачисления — /ocr off.'
+    echo 'Готово. В админ-боте проверьте /ocr. Проверяется только сумма, банк платёж не подтверждает. Лимит 500 ₽ на клиента за 24 ч. Отключение автозачисления — /ocr off.'
 else
     echo 'Бот не запустился. Возвращаю предыдущую версию.'
     cmp -s bot.py "$dir/bot.py" || { echo 'Файл изменён извне. Проверьте его вручную.'; exit 1; }
