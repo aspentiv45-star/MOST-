@@ -2503,13 +2503,11 @@ async def on_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             for rid, r in sorted(state["pay_req"].items(), key=lambda kv: int(kv[0]), reverse=True):
                 if r["user"] == str(update.effective_user.id) and r["status"] == "ok" \
                         and time.time() - r.get("at", 0) < 24 * 3600:
-                    r["status"] = "used"
                     req = r
-                    save_state(state)
                     break
         if req:
             await submit_payment(update.effective_user, TOPUP, data, msg.caption, msg, 1, req["amount"],
-                                 tuple(req["then"]) if req.get("then") else None)
+                                 tuple(req["then"]) if req.get("then") else None, request_id=rid)
             return
     if target is None:
         # Оплату принимаем только после выбора, за что она.
@@ -2528,46 +2526,213 @@ async def on_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await submit_payment(update.effective_user, target, data, msg.caption, msg, months, amount, then)
 
 
-async def submit_payment(user, target, data, comment, reply_to, months=1, amount=None, then=None):
+# ---------- локальная проверка пополнений ----------
+
+try:
+    import receipt_ocr
+except ModuleNotFoundError as e:
+    if e.name != "receipt_ocr":
+        raise
+    receipt_ocr = None
+
+receipt_tasks = set()
+
+
+def ocr_installed():
+    return receipt_ocr is not None and (receipt_ocr.ROOT / "ready").is_file()
+
+
+async def admin_ocr(update, ctx):
+    if not is_admin(update.effective_user.id):
+        return
+    action = " ".join(ctx.args or []).strip().lower()
     async with lock:
         state = load_state()
-        u = get_user(state, user)
-        pid = str(state["next_payment"])
-        state["next_payment"] += 1
-        if target == TOPUP:
-            price, days = int(amount or TOPUP_MIN), 0
-        else:
-            months, days, price = plan(state, target, months, user.id)
-        state["payments"][pid] = {"user": str(user.id), "target": target, "status": "pending",
-                                  "price": price, "days": days, "created": int(time.time())}
-        if then:
-            state["payments"][pid]["then"] = list(then)
-        save_state(state)
+        if action in ("on", "off"):
+            state["settings"]["ocr_auto"] = action == "on"
+            save_state(state)
+    mode = "включено" if state["settings"].get("ocr_auto", True) else "отключено"
+    text = (f"EasyOCR · автозачисление {mode}. Лимит {receipt_ocr.LIMIT} ₽ на клиента за 24 часа.\n"
+            "Отключить — /ocr off. Включить — /ocr on.\n"
+            "Скриншот можно подделать. Банк не подтверждает зачисление через OCR."
+            if ocr_installed() else "Локальный проверяющий модуль не установлен. Заявки проверяются вручную.")
+    await update.message.reply_text(text)
 
+
+def credit_receipt(state, payment, by):
+    """Call only for a pending top-up, in the same transaction as the decision."""
+    u = state["users"].setdefault(payment["user"], {"name": payment["user"]})
+    u["balance"] = u.get("balance", 0) + payment["price"]
+    payment.update(status="approved", by=by, credited_at=time.time())
+    if by == "easyocr":
+        payment["via"] = "easyocr"
+    return u["balance"]
+
+
+async def notify_receipt(payment, amount_after):
+    uid = int(payment["user"])
+    result = f"✅ Баланс пополнен на {payment['price']} ₽, теперь {amount_after} ₽."
+    try:
+        await USER_BOT.send_message(uid, result, reply_markup=KEYBOARD)
+    except Exception:
+        log.warning("Не удалось уведомить клиента %s о пополнении", uid)
+    if payment.get("then"):
+        try:
+            ok, text = await buy_with_balance(uid, *payment["then"])
+        except Exception:
+            log.exception("Ошибка покупки после пополнения клиента %s", uid)
+            text = "Проверьте баланс и конфиги. При обработке покупки произошла ошибка."
+        result += f"\n{text}"
+        try:
+            await USER_BOT.send_message(uid, text)
+        except Exception:
+            pass
+    return result
+
+
+async def settle_receipt(pid, rows, delivered):
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            p = state["payments"].get(pid)
+            if not p or p.get("target") != TOPUP:
+                return None
+            uid = p["user"]
+            req = state["pay_req"].get(p.get("request"), {})
+            requisites = pay_text()
+            report = (receipt_ocr.inspect(rows, p["price"], requisites, req.get("at"), p["created"])
+                      if rows else {"summary": "Текст не удалось распознать."})
+            why = receipt_ocr.decision(state, pid, report, requisites, time.time(), delivered)
+            balance_after = None
+            if p["status"] != "pending":
+                verdict = "Уже одобрено" if p["status"] == "approved" else "Уже отклонено"
+            else:
+                if blocked_until(state, uid) or not is_approved(state, uid) or state["users"].get(uid, {}).get("approved") is False:
+                    why = "Доступ клиента ограничен"
+                if why:
+                    verdict = f"⚠️ Вручную · {why}"
+                else:
+                    balance_after = credit_receipt(state, p, "easyocr")
+                    verdict = f"✅ Автозачисление +{p['price']} ₽"
+            note = f"🤖 EasyOCR · {verdict}\n{report['summary']}\nПоступление в банк не проверено."
+            p["ocr_note"] = note
+            save_state_in_db(db, state)
+    return p, balance_after
+
+
+async def check_receipt(pid, data, messages, caption):
+    try:
+        rows = await receipt_ocr.read(data) if data else None
+    except Exception as exc:
+        log.warning("EasyOCR №%s: %s", pid, type(exc).__name__)
+        rows = None
+    result = await settle_receipt(pid, rows, bool(ADMINS) and set(messages) == ADMINS)
+    if result is None:
+        return
+    p, amount_after = result
+    note = p["ocr_note"]
+    # An admin may have clicked a pending button while OCR was running.
+    if p["status"] != "pending" and amount_after is None:
+        return
+    if amount_after is not None:
+        note += "\n" + await notify_receipt(p, amount_after)
+    for admin in ADMINS:
+        try:
+            if admin in messages:
+                await ADMIN_BOT.edit_message_caption(chat_id=admin, message_id=messages[admin],
+                    caption=(caption + "\n\n" + note)[:900],
+                    reply_markup=payment_buttons(pid) if p["status"] == "pending" else None)
+                continue
+        except Exception:
+            pass
+        try:
+            await ADMIN_BOT.send_message(admin, f"Пополнение №{pid} · {p['price']} ₽ · ID {p['user']}\n{note}")
+        except Exception:
+            log.warning("Не удалось сообщить администратору %s о проверке №%s", admin, pid)
+
+
+async def receipt_job(pid, data, messages, caption):
+    try:
+        await check_receipt(pid, data, messages, caption)
+    except Exception:
+        log.exception("Ошибка проверки пополнения №%s", pid)
+        for admin in ADMINS:
+            try:
+                await ADMIN_BOT.send_message(admin, f"⚠️ Ошибка EasyOCR №{pid}. Сверьте статус в /pending и перевод в банке.")
+            except Exception:
+                pass
+
+
+async def submit_payment(user, target, data, comment, reply_to, months=1, amount=None, then=None, request_id=None):
+    scan = target == TOPUP and ocr_installed()
+    async with lock:
+        with state_db() as db:
+            state = load_state_from_db(db)
+            u = get_user(state, user)
+            pid = str(state["next_payment"])
+            state["next_payment"] += 1
+            if target == TOPUP:
+                price, days = int(amount or TOPUP_MIN), 0
+            else:
+                months, days, price = plan(state, target, months, user.id)
+            p = {"user": str(user.id), "target": target, "status": "pending", "price": price,
+                 "days": days, "created": time.time()}
+            state["payments"][pid] = p
+            if then:
+                p["then"] = list(then)
+            r = state["pay_req"].get(request_id)
+            if (r and target == TOPUP and r["user"] == p["user"] and r["status"] == "ok" and r["amount"] == price
+                    and 0 <= p["created"] - r.get("at", 0) < 86400):
+                r.update(status="used", payment=pid)
+                p["request"] = request_id
+            if scan:
+                p["receipt_sha"] = receipt_ocr.digest(data)
+                p["ocr_note"] = "🤖 Идёт проверка. Если результата нет, сверьте перевод в банке."
+            save_state_in_db(db, state)
     term = f" на {days} дней" if days else ""
     if then:
         term += f"\nПосле пополнения — оплата: {target_label(state, then[0])}"
-    caption = (f"Оплата №{pid} — {price} ₽\n{u['name']}\nID {user.id}\n"
-               f"За: {target_label(state, target)}{term}"
-               + ("\n⚠️ Проверьте, что сумма на скриншоте совпадает." if target == TOPUP else ""))
+    caption = (f"Оплата №{pid} — {price} ₽\n{u['name'][:100]}\nID {user.id}\n"
+               f"За: {target_label(state, target)}{term}")
     if comment:
-        caption += f"\nКомментарий: {comment}"
-    # file_id одного бота не годится для другого — пересылаем саму картинку,
-    # а file_id админ-бота запоминаем, чтобы показать её снова в «Оплаты».
-    photo_id = None
+        caption += f"\nКомментарий клиента: {comment[:120]}"
+    caption = caption[:340]
+    initial = caption + ("\n\n" + p["ocr_note"] if scan else
+                         "\n⚠️ Проверьте сумму и поступление в банке." if target == TOPUP else "")
+    photo_id, document, messages = None, False, {}
     for admin in ADMINS:
         try:
-            sent = await ADMIN_BOT.send_photo(admin, photo=io.BytesIO(data), caption=caption,
+            sent = await ADMIN_BOT.send_photo(admin, photo=io.BytesIO(data), caption=initial,
                                               reply_markup=payment_buttons(pid))
             photo_id = photo_id or sent.photo[-1].file_id
         except Exception:
-            log.exception("не удалось отправить оплату админу %s", admin)
+            try:
+                sent = await ADMIN_BOT.send_document(admin, document=io.BytesIO(data), filename="receipt.jpg",
+                                                     caption=initial, reply_markup=payment_buttons(pid))
+                if not photo_id:
+                    photo_id, document = sent.document.file_id, True
+            except Exception:
+                log.warning("Не удалось доставить оплату №%s админу %s", pid, admin)
+                continue
+        messages[admin] = sent.message_id
     if photo_id:
         async with lock:
             state = load_state()
-            state["payments"][pid]["photo"] = photo_id
+            state["payments"][pid]["document" if document else "photo"] = photo_id
             save_state(state)
-    await reply_to.reply_text("Скриншот отправлен администратору. Как только он подтвердит оплату, придёт сообщение.")
+    if scan:
+        # Keep a bounded number of images in RAM. Excess requests remain manual.
+        if len(receipt_tasks) >= 5 or len(data) > receipt_ocr.MAX_BYTES:
+            data = None
+        task = asyncio.create_task(receipt_job(pid, data, messages, caption))
+        receipt_tasks.add(task)
+        task.add_done_callback(receipt_tasks.discard)
+    await reply_to.reply_text(
+        "Скриншот принят. Проверяем пополнение. Если потребуется, администратор сверит перевод вручную."
+        if messages else "Заявка сохранена, но скриншот не доставлен. Обратитесь в поддержку.")
+
+
+# ---------- конец проверки пополнений ----------
 
 
 def config_card(state, pub, p, back=True):
@@ -4748,7 +4913,11 @@ async def send_waiting(message):
     for pid, p in pending:
         caption = (f"Оплата №{pid} от {fmt_date(p['created'])}\n{user_name(state, p['user'])}\nID {p['user']}\n"
                    f"За: {target_label(state, p.get('target', NEW))}")
-        if p.get("photo"):
+        if p.get("target") == TOPUP:
+            caption += f"\nСумма — {p['price']} ₽\n" + p.get("ocr_note", "")
+        if p.get("document"):
+            await message.reply_document(p["document"], caption=caption, reply_markup=payment_buttons(pid))
+        elif p.get("photo"):
             await message.reply_photo(p["photo"], caption=caption, reply_markup=payment_buttons(pid))
         else:
             await message.reply_text(caption, reply_markup=payment_buttons(pid))
@@ -5160,15 +5329,19 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 return
             r["status"] = "ok" if verdict == "ok" else "no"
             r["at"] = time.time()
+            details = pay_text() if verdict == "ok" else ""
+            if details and receipt_ocr:
+                r["requisites_sha"] = receipt_ocr.digest(details.encode())
             save_state(state)
         await query.answer()
         uid = int(r["user"])
         try:
             if verdict == "ok":
                 await USER_BOT.send_message(
-                    uid, f"💳 Реквизиты для пополнения на {r['amount']} ₽:\n\n{pay_text()}\n\n"
+                    uid, f"💳 Реквизиты для пополнения на {r['amount']} ₽:\n\n{details}\n\n"
                          f"Переведите ровно {r['amount']} ₽ и пришлите сюда скриншот перевода одним фото. "
-                         "Реквизиты действуют 24 часа.")
+                         "Реквизиты действуют 24 часа." + (" Для быстрой проверки на чеке должны быть видны сумма, "
+                         "статус, дата, время, телефон получателя и номер операции СБП." if ocr_installed() else ""))
             else:
                 await USER_BOT.send_message(uid, "Запрос реквизитов отклонён. Если это ошибка — напишите в поддержку.")
         except Exception:
@@ -5624,37 +5797,33 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(user_card(state, peer["user"]), reply_markup=user_buttons(peer["user"]))
         return
 
+    if action not in ("ok", "no"):
+        await query.answer()
+        return
     async with lock:
-        state = load_state()
-        payment = state["payments"].get(arg)
-        if not payment or payment["status"] != "pending":
-            await query.answer("Эта оплата уже разобрана.")
-            return
-        payment["status"] = "approved" if action == "ok" else "rejected"
-        payment["by"] = query.from_user.id
-        save_state(state)
+        with state_db() as db:
+            state = load_state_from_db(db)
+            payment = state["payments"].get(arg)
+            error = None
+            if not payment or payment["status"] != "pending":
+                error = "Эта оплата уже разобрана."
+            elif action == "ok" and payment.get("target") == TOPUP:
+                prior = receipt_ocr.duplicate(state["payments"], arg, approved_only=True) if receipt_ocr else None
+                if prior:
+                    error = f"Повтор уже зачисленной заявки №{prior}. Сверьте выписку."
+                else:
+                    amount_after = credit_receipt(state, payment, query.from_user.id)
+            else:
+                payment.update(status="approved" if action == "ok" else "rejected", by=query.from_user.id)
+            if not error:
+                save_state_in_db(db, state)
+    if error:
+        await query.answer(error, show_alert=True)
+        return
     await query.answer()
-
     uid = int(payment["user"])
     if action == "ok" and payment.get("target") == TOPUP:
-        async with lock:
-            state = load_state()
-            u = state["users"].setdefault(str(uid), {"name": str(uid)})
-            u["balance"] = u.get("balance", 0) + payment["price"]
-            save_state(state)
-        result = f"✅ Баланс пополнен на {payment['price']} ₽, теперь {u['balance']} ₽."
-        try:
-            await USER_BOT.send_message(uid, f"💰 Баланс пополнен на {payment['price']} ₽. Теперь {u['balance']} ₽.",
-                                        reply_markup=KEYBOARD)
-        except Exception:
-            pass
-        if payment.get("then"):
-            ok, text = await buy_with_balance(uid, *payment["then"])
-            result += f"\n{text}"
-            try:
-                await USER_BOT.send_message(uid, text)
-            except Exception:
-                pass
+        result = await notify_receipt(payment, amount_after)
     elif action == "ok":
         result = "✅ Одобрено. " + await grant(uid, payment.get("target", NEW), payment.get("days") or DAYS)
     else:
@@ -5664,8 +5833,8 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 uid, "Оплата не подтверждена. Если это ошибка — пришлите скриншот ещё раз или напишите администратору.")
         except Exception:
             pass
-    if query.message.photo:
-        await query.edit_message_caption(f"{query.message.caption}\n\n{result}")
+    if query.message.photo or query.message.document:
+        await query.edit_message_caption(f"{query.message.caption[:740]}\n\n{result[:160]}")
     else:
         await query.edit_message_text(f"{query.message.text}\n\n{result}")
 
@@ -7685,6 +7854,7 @@ def build_admin_app():
     app.add_handler(CommandHandler(["start", "help"], admin_start))
     app.add_handler(CommandHandler("users", admin_users))
     app.add_handler(CommandHandler("stats", admin_stats))
+    app.add_handler(CommandHandler("ocr", admin_ocr))
     app.add_handler(CommandHandler("pending", admin_pending))
     app.add_handler(CommandHandler("sources", admin_sources))
     app.add_handler(CommandHandler("reviews", admin_reviews))
