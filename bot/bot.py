@@ -792,7 +792,7 @@ def obfs_params(peer, params):
     return params
 
 
-def client_conf(peer, params, host, port=None, *, tiktok_android=False):
+def client_conf(peer, params, host, port=None):
     allowed = (router_allowed_ips(host) if peer.get("kind") in ROUTER_KINDS else
                (FULL_TUNNEL if SMART_FULL else smart_allowed_ips()) if mode_of(peer) == "smart" else
                selected_routes(host) if mode_of(peer) == "split" else
@@ -805,12 +805,6 @@ def client_conf(peer, params, host, port=None, *, tiktok_android=False):
         f"DNS = {CLIENT_DNS}",
         "MTU = 1280",
     ]
-    if tiktok_android:
-        if peer.get("kind") in ROUTER_KINDS or mode_of(peer) not in ("split", "smart"):
-            raise ValueError("TikTok доступен только для обычных конфигов телефона")
-        # AmneziaWG Android binds these routes to the installed TikTok app's UID.
-        lines.append("IncludedApplications = com.zhiliaoapp.musically")
-        allowed = FULL_TUNNEL
     lines += [f"{k} = {v}" for k, v in obfs_params(peer, params).items()]
     lines += [
         "",
@@ -1111,23 +1105,8 @@ async def dynamic_loop():
 
 # Separate from the legacy "smart" mode, which can be a full tunnel.
 # Use exact DNS answers on shared hosting. No default route or whole CDN ranges.
-# First-party API, regional bootstrap and media hosts. Keep shared CDNs as
-# individual DNS answers. The NL web client also uses .tiktokw.eu and .tiktokv.eu.
-SELECT_TIKTOK = (
-    "location.tiktokw.eu", "api16-normal-useastred.tiktokv.eu", "api16-core-useastred.tiktokv.eu",
-    "webapp-useastred.eu.tiktok.com", "libraweb16-normal-useastred.tiktokw.eu",
-    "starling16-normal-useastred.tiktokv.eu", "mssdk16-normal-useastred.tiktokw.eu",
-    "sf-tcc-config.tiktokcdn-eu.com", "v16m.tiktokcdn-eu.com", "v19.tiktokcdn-eu.com",
-    "api16-normal-c-useast2a.tiktokv.com", "api16-normal-alisg.tiktokv.com",
-    "api16-normal-useast1a.tiktokv.com", "api16-core-c-useast1a.tiktokv.com",
-    "api19-normal-c-useast1a.tiktokv.com", "api22-normal-c-useast1a.tiktokv.com",
-    "v16-webapp-prime.tiktok.com", "v19-webapp-prime.tiktok.com",
-    "v16.tiktokcdn.com", "v16m.tiktokcdn.com", "v19.tiktokcdn.com",
-    *TIKTOK_HOSTS, "tiktok.com",
-)
-SELECT_TIKTOK_LIMIT = 160
 SELECT_HOSTS = (
-    *SMART_SERVICES["ChatGPT"], *SELECT_TIKTOK, "auth.openai.com",
+    *SMART_SERVICES["ChatGPT"], *TIKTOK_HOSTS, "tiktok.com", "auth.openai.com",
     "www.instagram.com", "www.facebook.com", "web.whatsapp.com",
     "www.youtube.com", "youtubei.googleapis.com", "i.ytimg.com", "web.telegram.org",
 )
@@ -1136,16 +1115,16 @@ SELECT_IPS = {}
 
 async def selected_answers(host):
     # TikTok rotates several pools on shared CDNs. Keep individual answers only.
-    rolling = host in SELECT_TIKTOK
+    rolling = host in ("tiktok.com", "www.tiktok.com", "m.tiktok.com")
     ips = await resolve((host,), 16 if rolling else 6)
     if rolling and ips:
         ips = ips | await resolve((host,), 16)
     return ips
 
 
-async def refresh_selected(hosts=SELECT_HOSTS):
+async def refresh_selected():
     # Bound DNS concurrency and retain the previous addresses on transient errors.
-    hosts = list(dict.fromkeys(hosts))
+    hosts = list(dict.fromkeys(SELECT_HOSTS))
     for start in range(0, len(hosts), 6):
         group = hosts[start:start + 6]
         answers = await asyncio.gather(*(selected_answers(h) for h in group))
@@ -1153,36 +1132,19 @@ async def refresh_selected(hosts=SELECT_HOSTS):
             public = {str(ip) for ip in map(ipaddress.IPv4Address, ips)
                       if ip.is_global and not ip.is_multicast}
             if public:
-                if name in SELECT_TIKTOK:
-                    # Most recent first. Do not retain the lowest IPs forever.
-                    ordered = dict.fromkeys([*sorted(public), *SELECT_IPS.get(name, ())])
-                    SELECT_IPS[name] = tuple(ordered)[:32]
-                else:
-                    SELECT_IPS[name] = public
-
-
-def tiktok_answers():
-    # Share the route budget across hosts, including small regional pools.
-    pools = [SELECT_IPS.get(host, ()) for host in SELECT_TIKTOK]
-    answers = set()
-    for i in range(32):
-        for pool in pools:
-            if i < len(pool):
-                answers.add(pool[i])
-                if len(answers) >= SELECT_TIKTOK_LIMIT:
-                    return answers
-    return answers
+                if name in TIKTOK_HOSTS or name == "tiktok.com":
+                    previous = SELECT_IPS.get(name, set()) - public
+                    public.update(sorted(previous)[:max(0, 32-len(public))])
+                SELECT_IPS[name] = public
 
 
 async def selected_loop():
-    cycle = 0
     while True:
         try:
-            await refresh_selected(SELECT_TIKTOK if cycle else SELECT_HOSTS)
+            await refresh_selected()
         except Exception:
             log.exception("Не удалось обновить адреса для Умного VPN")
-        cycle = (cycle + 1) % 4
-        await asyncio.sleep(900)
+        await asyncio.sleep(3600)
 
 
 def selected_routes(host):
@@ -1195,9 +1157,7 @@ def selected_routes(host):
         net = ipaddress.ip_network(prefix)
         if net.is_global and not net.is_multicast and net.prefixlen >= (16 if net.version == 4 else 32):
             networks.add(net)
-    selected = {name: ips for name, ips in SELECT_IPS.items() if name not in SELECT_TIKTOK}
-    selected["TikTok"] = tiktok_answers()
-    for cache in (selected, PC_HOST_IPS):
+    for cache in (SELECT_IPS, PC_HOST_IPS):
         for name, ips in cache.items():
             if cache is PC_HOST_IPS and "discord" not in name:
                 continue
@@ -1340,19 +1300,16 @@ def peer_pub(peer):
 
 
 def download_buttons(pub, mode=None):
-    tiktok = [InlineKeyboardButton("🎵 Только TikTok · Android", callback_data=f"dl:tt:{pub}")]
     if mode == "split":
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("📄 Файл для AmneziaWG", callback_data=f"dl:file:{pub}")],
             [InlineKeyboardButton("🔳 QR-код", callback_data=f"dl:qr:{pub}")],
-            tiktok,
             [InlineKeyboardButton("📦 Все режимы сразу", callback_data=f"dl:allm:{pub}")],
             [InlineKeyboardButton("⬅️ К конфигу", callback_data=f"cfg:{pub}")],
         ])
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🍏 iPhone / 💻 Windows, Mac", callback_data=f"dl:ios:{pub}")],
         [InlineKeyboardButton("🤖 Android", callback_data=f"dl:and:{pub}")],
-        *([tiktok] if mode == "smart" else []),
         [InlineKeyboardButton("📦 Все режимы сразу", callback_data=f"dl:allm:{pub}")],
         [InlineKeyboardButton("⬅️ К конфигу", callback_data=f"cfg:{pub}")],
     ])
@@ -1586,24 +1543,6 @@ async def send_guide_video(chat_id, which, auto=False):
         state.setdefault("video_ids", {})[which] = {"id": msg.video.file_id, "size": size}
         save_state(state)
     return True
-
-
-async def deliver_tiktok(chat_id, peer):
-    params = server_params(peer_iface(peer)[1])
-    _, host, port = peer_variants(peer)[0]
-    text = client_conf(peer, params, host, port, tiktok_android=True)
-    await USER_BOT.send_document(
-        chat_id, document=io.BytesIO(text.encode()), filename=f"{file_base(peer)[:8]}-tiktok.conf",
-        caption=(
-            "🎵 Только TikTok · AmneziaWG для Android\n"
-            "Для обычного TikTok из Google Play (com.zhiliaoapp.musically). "
-            "Остальные приложения идут напрямую. В режиме «Блокировать соединения без VPN» "
-            "они могут потерять доступ к сети.\n\n"
-            "1. Остановите TikTok в настройках Android.\n"
-            "2. Отключите старый туннель. В AmneziaWG нажмите «+», добавьте этот файл и включите его.\n"
-            "3. Откройте TikTok. Для других приложений вернитесь к прежнему туннелю.\n"
-            "Ключ и срок те же. Регион ленты определяет TikTok."
-        ), reply_markup=InlineKeyboardMarkup([[CLOSE_BUTTON]]))
 
 
 async def deliver_peer(chat_id, peer, how):
@@ -3083,15 +3022,9 @@ async def on_user_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif how in ("nl", "back"):
             prompt = "добавьте файл в AmneziaWG" if mode_of(peer) == "split" else "на каком устройстве подключаете?"
             await query.edit_message_text(f"📥 {title(peer)}: {prompt}", reply_markup=download_buttons(pub, mode_of(peer)))
-        elif how in ("ios", "key", "file", "qr", "amk", "amq", "amf", "tt"):
+        elif how in ("ios", "key", "file", "qr", "amk", "amq", "amf"):
             try:
-                if how == "tt":
-                    if peer.get("kind") in ROUTER_KINDS or mode_of(peer) not in ("split", "smart"):
-                        await show_card(query, pub, "Выберите «Умный VPN» или «Основной» на телефоне.")
-                        return
-                    await deliver_tiktok(uid, peer)
-                else:
-                    await deliver_peer(query.message.chat_id, peer, how)
+                await deliver_peer(query.message.chat_id, peer, how)
             except NetworkError:
                 await query.message.reply_text("Telegram не подтвердил отправку. Если сообщение не пришло, повторите скачивание.")
                 return
