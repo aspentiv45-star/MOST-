@@ -2552,7 +2552,7 @@ async def admin_ocr(update, ctx):
             state["settings"]["ocr_auto"] = action == "on"
             save_state(state)
     mode = "включено" if state["settings"].get("ocr_auto", True) else "отключено"
-    text = (f"EasyOCR · автозачисление {mode}. Лимит {receipt_ocr.LIMIT} ₽ на клиента за 24 часа.\n"
+    text = (f"OCR · проверяется только сумма. Автозачисление {mode}. Лимит {receipt_ocr.LIMIT} ₽ на клиента за 24 часа.\n"
             "Отключить — /ocr off. Включить — /ocr on.\n"
             "Скриншот можно подделать. Банк не подтверждает зачисление через OCR."
             if ocr_installed() else "Локальный проверяющий модуль не установлен. Заявки проверяются вручную.")
@@ -2564,8 +2564,8 @@ def credit_receipt(state, payment, by):
     u = state["users"].setdefault(payment["user"], {"name": payment["user"]})
     u["balance"] = u.get("balance", 0) + payment["price"]
     payment.update(status="approved", by=by, credited_at=time.time())
-    if by == "easyocr":
-        payment["via"] = "easyocr"
+    if by == "amount_ocr":
+        payment["via"] = "amount_ocr"
     return u["balance"]
 
 
@@ -2598,10 +2598,9 @@ async def settle_receipt(pid, rows, delivered):
             if not p or p.get("target") != TOPUP:
                 return None
             uid = p["user"]
-            req = state["pay_req"].get(p.get("request"), {})
             requisites = pay_text()
-            report = (receipt_ocr.inspect(rows, p["price"], requisites, req.get("at"), p["created"])
-                      if rows else {"summary": "Текст не удалось распознать."})
+            report = (receipt_ocr.inspect(rows, p["price"])
+                      if rows is not None else {"summary": "Распознавание недоступно."})
             why = receipt_ocr.decision(state, pid, report, requisites, time.time(), delivered)
             balance_after = None
             if p["status"] != "pending":
@@ -2612,9 +2611,9 @@ async def settle_receipt(pid, rows, delivered):
                 if why:
                     verdict = f"⚠️ Вручную · {why}"
                 else:
-                    balance_after = credit_receipt(state, p, "easyocr")
+                    balance_after = credit_receipt(state, p, "amount_ocr")
                     verdict = f"✅ Автозачисление +{p['price']} ₽"
-            note = f"🤖 EasyOCR · {verdict}\n{report['summary']}\nПоступление в банк не проверено."
+            note = f"🤖 OCR · {verdict}\n{report['summary']}\nПоступление в банк не проверено."
             p["ocr_note"] = note
             save_state_in_db(db, state)
     return p, balance_after
@@ -2624,7 +2623,7 @@ async def check_receipt(pid, data, messages, caption):
     try:
         rows = await receipt_ocr.read(data) if data else None
     except Exception as exc:
-        log.warning("EasyOCR №%s: %s", pid, type(exc).__name__)
+        log.warning("OCR №%s: %s", pid, type(exc).__name__)
         rows = None
     result = await settle_receipt(pid, rows, bool(ADMINS) and set(messages) == ADMINS)
     if result is None:
@@ -2658,7 +2657,7 @@ async def receipt_job(pid, data, messages, caption):
         log.exception("Ошибка проверки пополнения №%s", pid)
         for admin in ADMINS:
             try:
-                await ADMIN_BOT.send_message(admin, f"⚠️ Ошибка EasyOCR №{pid}. Сверьте статус в /pending и перевод в банке.")
+                await ADMIN_BOT.send_message(admin, f"⚠️ Ошибка OCR №{pid}. Сверьте статус в /pending и перевод в банке.")
             except Exception:
                 pass
 
@@ -5340,8 +5339,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await USER_BOT.send_message(
                     uid, f"💳 Реквизиты для пополнения на {r['amount']} ₽:\n\n{details}\n\n"
                          f"Переведите ровно {r['amount']} ₽ и пришлите сюда скриншот перевода одним фото. "
-                         "Реквизиты действуют 24 часа." + (" Для быстрой проверки на чеке должны быть видны сумма, "
-                         "статус, дата, время, телефон получателя и номер операции СБП." if ocr_installed() else ""))
+                         "Реквизиты действуют 24 часа." + (" На скриншоте должна быть хорошо видна сумма перевода в рублях." if ocr_installed() else ""))
             else:
                 await USER_BOT.send_message(uid, "Запрос реквизитов отклонён. Если это ошибка — напишите в поддержку.")
         except Exception:
