@@ -26,21 +26,23 @@ fi
 ALTS="$*"
 [[ "$ALTS" =~ ^[0-9]+( [0-9]+)*$ ]] || die "использование: sudo bash alt-port.sh 443 [8054 ...] | off"
 AWG_PORT="$(awk -F' *= *' '$1=="ListenPort"{print $2; exit}' /etc/amnezia/amneziawg/awg0.conf)"
-[[ -n "$AWG_PORT" ]] || die "не нашёл порт AmneziaWG в /etc/amnezia/amneziawg/awg0.conf"
+[[ "$AWG_PORT" =~ ^[0-9]+$ ]] || die "не нашёл порт AmneziaWG в /etc/amnezia/amneziawg/awg0.conf"
 
 # Снимаем правила прошлой установки и ручные правила с тем же действием.
 systemctl stop most-altport 2>/dev/null || true
 for ALT in $ALTS; do
+  while iptables -w 5 -t nat -D PREROUTING -p udp --dport "$ALT" -m addrtype --dst-type LOCAL -j REDIRECT --to-ports "$AWG_PORT" 2>/dev/null; do :; done
   while iptables -t nat -D PREROUTING -p udp --dport "$ALT" -j REDIRECT --to-ports "$AWG_PORT" 2>/dev/null; do :; done
 done
 
+# LOCAL сохраняет транзитный UDP/443 клиентов (QUIC) для TikTok и других сайтов.
 cat >"$RULES" <<EOF
 #!/bin/bash
 # MOST: UDP $ALTS -> AmneziaWG ($AWG_PORT)
 for ALT in $ALTS; do
   case "\$1" in
-    up)   iptables -t nat -I PREROUTING -p udp --dport \$ALT -j REDIRECT --to-ports $AWG_PORT ;;
-    down) while iptables -t nat -D PREROUTING -p udp --dport \$ALT -j REDIRECT --to-ports $AWG_PORT 2>/dev/null; do :; done ;;
+    up)   iptables -w 5 -t nat -I PREROUTING -p udp --dport \$ALT -m addrtype --dst-type LOCAL -j REDIRECT --to-ports $AWG_PORT ;;
+    down) while iptables -w 5 -t nat -D PREROUTING -p udp --dport \$ALT -m addrtype --dst-type LOCAL -j REDIRECT --to-ports $AWG_PORT 2>/dev/null; do :; done ;;
   esac
 done
 EOF
