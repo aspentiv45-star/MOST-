@@ -10,40 +10,29 @@ import receipt_ocr as ocr
 with patch.dict(os.environ, BOT_TOKEN="1:test", ADMIN_BOT_TOKEN="2:test", ENDPOINT_HOST="192.0.2.1"):
     import bot
 
-NOW = ocr.datetime(2027, 1, 2, 12, 45, 50, tzinfo=ocr.MSK).timestamp()
-PAY = "СБП +7 (123) 456-78-91"
+NOW = 1800000000
+PAY = "СБП"
 
 
-def example(amount=300, operation="123456789012345"):
-    return [(line, .98) for line in (f"Сумма перевода: {amount},00 ₽", "Телефон получателя: +7 123 456-78-91",
-                                     "Статус: Исполнен", "Дата: 02.01.2027 12:45", f"Номер операции: {operation}")]
+def example(amount=300):
+    return [(str(amount), .98)]
 
 
 class Check(unittest.TestCase):
-    def test_strict_checks(self):
-        def match(rows, pay=PAY):
-            return ocr.inspect(rows, 300, pay, NOW-100, NOW)["match"]
-        self.assertTrue(match(example()))
-        dated = example()
-        dated[3] = ("2 января 2027 г. 12:45:00 (МСК)", .97)
-        self.assertTrue(match(dated + [("Итого 300 ₽", .90)]))
-        self.assertFalse(match(example(), "болванка"))
-        self.assertFalse(match(example(), PAY + " 8 123 456 78 90"))
-        for pos, bad in [(0, "Сумма: 300,01 ₽"), (0, "Сумма: 300 USD"), (1, "Телефон получателя: ***7891"),
-                         (2, "Статус: Не исполнен"), (3, "Дата: 01.01.2027 12:45"), (3, "02.01.2027 12:50"),
-                         (4, "Номер операции: abc")]:
-            rows = example()
-            rows[pos] = (bad, .99)
-            self.assertFalse(match(rows), bad)
-        for pos in range(5):
-            rows = example()
-            rows[pos] = (rows[pos][0], .35)
-            self.assertFalse(match(rows))
-        for bad in ["Платёж отменён", "Сумма: 450 ₽", "Образец", "Номер операции: 199299299299"]:
-            self.assertFalse(match(example() + [(bad, .99)]))
-        report = ocr.inspect(example(), 300, PAY, NOW-120, NOW)
-        self.assertNotIn("456-78", str(report))
-        self.assertNotIn("123456789012345", str(report))
+    def test_amount_only(self):
+        for text, amount in [("- 150 ₽", 150), ("−700 ₽", 700), ("−1 200 ₽", 1200),
+                             ("-—1 200 P", 1200), ("150,00 руб.", 150), ("Сумма перевода: 150 ₽", 150)]:
+            found = ocr.amount_line(text)
+            self.assertEqual(found, str(amount))
+            self.assertTrue(ocr.inspect([(found, .99)], amount)["match"])
+        for text in ("и получите 500₽", "1 663,34 ₽ → 963,34 ₽", "22:00", "150 USD",
+                     "+150 ₽", "150", "от 150 ₽", "150.5 ₽", "150 ₽ 500 ₽"):
+            self.assertIsNone(ocr.amount_line(text), text)
+
+    def test_manual_uncertain_or_ambiguous(self):
+        for candidates in ([], example(150) + example(500), example(150) * 2, [("150", .83)],
+                           example(151), [(ocr.amount_line("150,01 ₽"), .99)]):
+            self.assertFalse(ocr.inspect(candidates, 150)["match"])
 
 
 class Receipts(unittest.IsolatedAsyncioTestCase):
@@ -96,7 +85,7 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
         await self.upload()
         state = bot.load_state()
         self.assertEqual(state["users"]["11"]["balance"], 300)
-        self.assertEqual(state["payments"]["1"]["via"], "easyocr")
+        self.assertEqual(state["payments"]["1"]["via"], "amount_ocr")
         self.assertEqual(state["payments"]["1"]["photo"], "img")
         self.assertEqual(state["pay_req"]["1"]["payment"], "1")
         self.admin.send_photo.assert_awaited_once()
@@ -105,11 +94,11 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.balance(bot.load_state(), 11), 300)
         self.buy.assert_awaited_once()
 
-    async def test_duplicate_across_clients_and_new_images(self):
+    async def test_duplicate_file_across_clients(self):
         await self.request()
         await self.upload()
         self.user.id = 12
-        for data in (b"other-file", b"image"):
+        for data in (b"image", b"image"):
             await self.request()
             await self.upload(data)
         await self.click("ok:2")
@@ -118,9 +107,28 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Повтор", state["payments"]["2"]["ocr_note"])
         self.assertEqual(self.admin.send_photo.await_count, 3)
 
+    async def test_screens_and_limit(self):
+        for pid, amount in enumerate((150, 700, 1200), 1):
+            self.rows.return_value = example(amount)
+            await self.request(amount)
+            await self.upload(bytes([pid]))
+            payment = bot.load_state()["payments"][str(pid)]
+            self.assertEqual(payment["status"], "approved" if pid == 1 else "pending")
+            if pid > 1:
+                self.assertIn("Лимит", payment["ocr_note"])
+        self.assertEqual(bot.balance(bot.load_state(), 11), 150)
+        self.assertEqual(self.admin.send_photo.await_count, 3)
+
+    async def test_two_different_files_same_amount(self):
+        self.rows.return_value = example(150)
+        for data in (b"first", b"second"):
+            await self.request(150)
+            await self.upload(data)
+        self.assertEqual(bot.balance(bot.load_state(), 11), 300)
+
     async def test_daily_cap(self):
         for i, amount in enumerate((300, 200, 150)):
-            self.rows.return_value = example(amount, str(12345678901234+i))
+            self.rows.return_value = example(amount)
             await self.request(amount)
             await self.upload(str(i).encode())
         s = bot.load_state()
@@ -130,7 +138,7 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
         await self.click("ok:3")
         self.assertEqual(bot.balance(bot.load_state(), 11), 650)
         self.clock.return_value += 86401
-        self.rows.return_value = [(v.replace("02.01", "03.01"), c) for v,c in example(300,"12345678999999")]
+        self.rows.return_value = example()
         await self.request()
         await self.upload(b"day2")
         self.assertEqual(bot.balance(bot.load_state(), 11), 950)
@@ -166,11 +174,11 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
         await self.upload()
         self.assertIn("отключено", bot.load_state()["payments"]["1"]["ocr_note"])
         await bot.admin_ocr(Obj(effective_user=Obj(id=7), message=self.msg), Obj(args=["on"]))
-        self.rows.return_value = example(300, "222222222222")
+        self.rows.return_value = example()
         await self.request()
         bot.pay_text.return_value = PAY + " updated"
         await self.upload(b"img2")
-        self.rows.return_value = example(300,"333333333333")
+        self.rows.return_value = example()
         await bot.submit_payment(self.user, bot.TOPUP, b"img3", "", self.msg, amount=300)
         await asyncio.gather(*bot.receipt_tasks)
         self.assertEqual(bot.balance(bot.load_state(), 11), 0)
@@ -193,7 +201,7 @@ class Receipts(unittest.IsolatedAsyncioTestCase):
         s = bot.load_state()
         s["users"]["11"]["blocked_until"] = NOW+100
         bot.save_state(s)
-        self.rows.return_value = example(300,"444444444444")
+        self.rows.return_value = example()
         await bot.submit_payment(self.user, bot.TOPUP, b"blocked", None, self.msg, amount=300,request_id=rid)
         await asyncio.gather(*bot.receipt_tasks)
         self.assertEqual(bot.balance(bot.load_state(), 11), 0)
